@@ -977,4 +977,206 @@ describe("DuskWallet fallbackProvider lifecycle & outcome_unknown preservation",
     w3.destroy();
     (fb3.provider as any).destroy();
   });
+
+  it("closes live popup on wallet CLOSE, enforces strict raw-provider byte/contractId checks, signals onPopupBlocked expiry & cancel, and resumes deferred extension promotion after rejected connect", async () => {
+    vi.useFakeTimers();
+
+    // 1. Wallet-initiated CLOSE closes the live popup window (no zombie Approve button!) and includes requestId/method on uncertain sends.
+    const envClose = createFakeHostWindow();
+    const pClose = createWebPopupProvider({ connectUrl: CONNECT_URL, windowRef: envClose.hostWin });
+    const c1 = pClose.request({ method: "dusk_requestProfiles" });
+    const pop1 = envClose.popups[0]!;
+    const boot1 = randomHex16();
+    envClose.sendEnvelopeFromPopup(pop1, { protocol: POPUP_PROTOCOL_ID, v: POPUP_PROTOCOL_VERSION, type: "READY", boot: boot1 });
+    await flushMicrotasks();
+    const r1 = lastReqSentTo(pop1);
+    envClose.sendEnvelopeFromPopup(pop1, {
+      protocol: POPUP_PROTOCOL_ID,
+      v: POPUP_PROTOCOL_VERSION,
+      type: "CLOSE",
+      boot: boot1,
+      sessionId: r1.sessionId,
+      reason: "user_cancelled",
+    });
+    await expect(c1).rejects.toMatchObject({
+      code: ERROR_CODES.USER_REJECTED,
+      data: { reason: "wallet_closed" },
+    });
+    expect(pop1.closed).toBe(true);
+
+    // On sendTransaction, wallet CLOSE also closes the popup AND throws DuskWalletOutcomeUnknownError with requestId & method.
+    const s1 = pClose.request({
+      method: "dusk_sendTransaction",
+      params: { kind: "transfer", privacy: "public", to: SAMPLE_ACCOUNT, amount: "100" },
+    });
+    const pop2 = envClose.popups[1]!;
+    const boot2 = randomHex16();
+    envClose.sendEnvelopeFromPopup(pop2, { protocol: POPUP_PROTOCOL_ID, v: POPUP_PROTOCOL_VERSION, type: "READY", boot: boot2 });
+    await flushMicrotasks();
+    const r2 = lastReqSentTo(pop2);
+    envClose.sendEnvelopeFromPopup(pop2, {
+      protocol: POPUP_PROTOCOL_ID,
+      v: POPUP_PROTOCOL_VERSION,
+      type: "CLOSE",
+      boot: boot2,
+      sessionId: r2.sessionId,
+      reason: "tx_submitted",
+    });
+    await expect(s1).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof DuskWalletOutcomeUnknownError &&
+        err.code === ERROR_CODES.DISCONNECTED &&
+        (err.data as any)?.reason === "outcome_unknown" &&
+        (err.data as any)?.requestId === r2.requestId &&
+        (err.data as any)?.method === "dusk_sendTransaction"
+    );
+    expect(pop2.closed).toBe(true);
+
+    // 2. Raw popup provider rejects non-hex fnArgs strings and 31-byte contractIds BEFORE opening any popup!
+    const beforeInvalid = envClose.popups.length;
+    await expect(
+      pClose.request({
+        method: "dusk_sendTransaction",
+        params: {
+          kind: "contract_call",
+          privacy: "public",
+          contractId: "0x" + "11".repeat(32),
+          fnName: "deposit",
+          fnArgs: "not hex <x>",
+        },
+      })
+    ).rejects.toMatchObject({ code: ERROR_CODES.INVALID_PARAMS });
+    await expect(
+      pClose.request({
+        method: "dusk_sendTransaction",
+        params: {
+          kind: "contract_call",
+          privacy: "public",
+          contractId: new Array(31).fill(1),
+          fnName: "deposit",
+          fnArgs: "0xdeadbeef",
+        },
+      })
+    ).rejects.toMatchObject({ code: ERROR_CODES.INVALID_PARAMS });
+    await expect(
+      pClose.request({
+        method: "dusk_watchAsset",
+        params: { type: "DRC20", options: { contractId: "0x" + "11".repeat(31) } },
+      })
+    ).rejects.toMatchObject({ code: ERROR_CODES.INVALID_PARAMS });
+    expect(envClose.popups.length).toBe(beforeInvalid);
+    pClose.destroy();
+
+    // 3. onPopupBlocked: cancel (null without ctx.open()) -> 4001 popup_blocked_cancelled;
+    //    timeout -> aborts ctx.signal and stale ctx.open() does NOT call window.open()!
+    const envBlk = createFakeHostWindow({ blockPopups: true });
+    const pCancel = createWebPopupProvider({
+      connectUrl: CONNECT_URL,
+      windowRef: envBlk.hostWin,
+      onPopupBlocked: () => null,
+    });
+    await expect(pCancel.request({ method: "dusk_requestProfiles" })).rejects.toMatchObject({
+      code: ERROR_CODES.USER_REJECTED,
+      data: { reason: "popup_blocked_cancelled" },
+    });
+    pCancel.destroy();
+
+    let capturedCtx: { open: () => Window | null; signal: AbortSignal } | null = null;
+    const pExpire = createWebPopupProvider({
+      connectUrl: CONNECT_URL,
+      windowRef: envBlk.hostWin,
+      popupBlockedTimeoutMs: 500,
+      onPopupBlocked: (ctx) => {
+        capturedCtx = ctx;
+        return new Promise<Window | null>(() => {});
+      },
+    });
+    const expireP = pExpire.request({ method: "dusk_requestProfiles" });
+    await flushMicrotasks();
+    expect(capturedCtx?.signal.aborted).toBe(false);
+    const expireAssert = expect(expireP).rejects.toMatchObject({
+      code: ERROR_CODES.DISCONNECTED,
+      data: { reason: "popup_blocked" },
+    });
+    await vi.advanceTimersByTimeAsync(600);
+    await expireAssert;
+    expect(capturedCtx?.signal.aborted).toBe(true);
+    envBlk.setBlockPopups(false);
+    const popupsBeforeStaleOpen = envBlk.popups.length;
+    expect(capturedCtx?.open()).toBeNull();
+    expect(envBlk.popups.length).toBe(popupsBeforeStaleOpen);
+    pExpire.destroy();
+
+    // 4. Deferred late extension takes over once an in-flight fallback connect ends unauthorized (rejected 4001).
+    const envDef = createFakeHostWindow();
+    const winBusDef = makeStubWindow();
+    const fbDef = createWebPopupProviderDetail({ connectUrl: CONNECT_URL, windowRef: envDef.hostWin });
+    const wDef = createDuskWallet({ waitForProvider: false, fallbackProvider: fbDef });
+    await wDef.ready();
+    expect(wDef.providerInfo?.rdns).toBe("network.dusk.web-wallet");
+
+    const connP = wDef.connect();
+    const defPop = envDef.popups[0]!;
+    const defBoot = randomHex16();
+    envDef.sendEnvelopeFromPopup(defPop, { protocol: POPUP_PROTOCOL_ID, v: POPUP_PROTOCOL_VERSION, type: "READY", boot: defBoot });
+    await flushMicrotasks();
+    const defReq = lastReqSentTo(defPop);
+
+    const lateExt = makeExtDetail("ext-deferred-promote");
+    winBusDef.announce(lateExt);
+    await flushMicrotasks();
+    // Still on fallback while connect is in flight!
+    expect(wDef.providerInfo?.rdns).toBe("network.dusk.web-wallet");
+
+    // User rejects connect -> 4001 surfaces AND DuskWallet immediately promotes to the discovered extension!
+    envDef.sendEnvelopeFromPopup(defPop, {
+      protocol: POPUP_PROTOCOL_ID,
+      v: POPUP_PROTOCOL_VERSION,
+      type: "RES",
+      boot: defBoot,
+      sessionId: defReq.sessionId,
+      requestId: defReq.requestId,
+      ok: false,
+      error: { code: ERROR_CODES.USER_REJECTED, message: "User rejected" },
+    });
+    await expect(connP).rejects.toMatchObject({ code: ERROR_CODES.USER_REJECTED });
+    expect(wDef.providerInfo?.uuid).toBe(lateExt.info.uuid);
+    expect(wDef.providerInfo?.rdns).toBe("network.dusk.wallet");
+
+    wDef.destroy();
+    (fbDef.provider as any).destroy();
+
+    // 5. Conversely, if the user APPROVES the in-flight fallback connect after a late extension announced,
+    //    DuskWallet MUST stay on the authorized web-popup session and NOT steal it!
+    const envStay = createFakeHostWindow();
+    const winBusStay = makeStubWindow();
+    const fbStay = createWebPopupProviderDetail({ connectUrl: CONNECT_URL, windowRef: envStay.hostWin });
+    const wStay = createDuskWallet({ waitForProvider: false, fallbackProvider: fbStay });
+    await wStay.ready();
+    const stayP = wStay.connect();
+    const stayPop = envStay.popups[0]!;
+    const stayBoot = randomHex16();
+    envStay.sendEnvelopeFromPopup(stayPop, { protocol: POPUP_PROTOCOL_ID, v: POPUP_PROTOCOL_VERSION, type: "READY", boot: stayBoot });
+    await flushMicrotasks();
+    const stayReq = lastReqSentTo(stayPop);
+    winBusStay.announce(makeExtDetail("ext-must-not-steal"));
+    await flushMicrotasks();
+    envStay.sendEnvelopeFromPopup(stayPop, {
+      protocol: POPUP_PROTOCOL_ID,
+      v: POPUP_PROTOCOL_VERSION,
+      type: "RES",
+      boot: stayBoot,
+      sessionId: stayReq.sessionId,
+      requestId: stayReq.requestId,
+      ok: true,
+      result: [{ profileId: "p0", account: SAMPLE_ACCOUNT }],
+      state: { authorized: true, chainId: "dusk:2" },
+    });
+    await expect(stayP).resolves.toHaveLength(1);
+    expect(wStay.providerInfo?.rdns).toBe("network.dusk.web-wallet");
+    expect(wStay.state.authorized).toBe(true);
+
+    wStay.destroy();
+    (fbStay.provider as any).destroy();
+  });
 });

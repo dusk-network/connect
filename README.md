@@ -682,7 +682,7 @@ const wallet = createDuskWallet({
   fallbackProvider: createWebPopupProviderDetail({
     connectUrl: "https://wallet.dusk.network/connect.html",
     // Optional recovery hook if Safari blocks window.open() after an async gap
-    onPopupBlocked: ({ open }) => showContinueButtonAndReturnWindow(open),
+    onPopupBlocked: ({ open, signal }) => showContinueButtonAndReturnWindow(open, signal),
   }),
 });
 
@@ -713,7 +713,7 @@ await wallet.sendTransfer({ privacy: "public", to: "...", amount: "1000000000" }
   the user's click handler when async work runs *before* the first request.
 - **Retry safety:** If the popup closes, reloads, times out, or is destroyed
   after `dusk_sendTransaction` is dispatched, the provider rejects with
-  `DuskWalletOutcomeUnknownError` (`code: 4900`, `data: { reason: "outcome_unknown" }`),
+  `DuskWalletOutcomeUnknownError` (`code: 4900`, `data: { reason: "outcome_unknown", requestId, method }`),
   never `4100`. Check wallet activity or the explorer before retrying.
 - **Wire protocol:** Wallet implementers can import the canonical JSON-string
   envelope codec (`encodePopupEnvelope`, `parsePopupEnvelope`, origin policy,

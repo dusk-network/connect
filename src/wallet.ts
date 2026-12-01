@@ -212,6 +212,7 @@ export class DuskWallet {
   private _destroyed = false;
   private _readyPromise: Promise<void>;
   private readonly _providerReadTimeoutMs: number;
+  private readonly _autoRefresh: boolean;
   private _stopDiscovery: (() => void) | null = null;
   private _explicitProvider = false;
   private readonly _fallbackProvider: DuskProviderDetail | null = null;
@@ -364,6 +365,7 @@ export class DuskWallet {
     if (!Number.isInteger(this._providerReadTimeoutMs) || this._providerReadTimeoutMs <= 0 || this._providerReadTimeoutMs > 2_147_483_647) {
       throw new TypeError("providerReadTimeoutMs must be an integer between 1 and 2147483647");
     }
+    this._autoRefresh = opts.autoRefresh !== false;
     this._explicitProvider = Boolean(opts.provider);
     this._fallbackProvider =
       opts.fallbackProvider && isDuskProviderDetail(opts.fallbackProvider)
@@ -387,35 +389,7 @@ export class DuskWallet {
 
     this._stopDiscovery = subscribeDuskProviders((detail) => {
       if (!this._registerDiscoveredProvider(detail, { notify: false })) return;
-      const fallbackBusy =
-        this._interactiveInFlight > 0 ||
-        (isWebPopupProvider(this._provider) && this._provider.isBusy);
-      const fallbackActive =
-        this._fallbackProvider !== null &&
-        this._provider === this._fallbackProvider.provider &&
-        !this._fallbackManuallySelected &&
-        !this._state.authorized &&
-        !fallbackBusy;
-      if (fallbackActive && !this._explicitProvider) {
-        // An injected extension arrived after startup while fallback was idle:
-        // remove auto-attached fallback and let standard discovery select the extension.
-        this._providers.delete(this._fallbackProvider.info.uuid);
-        this._unbindProviderEvents();
-        this._provider = null;
-        this._selectionEpoch++;
-        this._autoSelectDiscoveredProvider({ notify: false });
-        if (this._provider) {
-          this._bindProviderEvents();
-          this._hydrateFromProvider(this._provider, { notify: false });
-          if (opts.autoRefresh !== false) {
-            void this.refresh().catch(() => {});
-          }
-        } else {
-          this._syncAvailableProviders({ notify: false });
-        }
-        this._notify();
-        return;
-      }
+      if (this._maybePromoteFromFallback({ allowIdleGrace: false })) return;
       if (this._readySettled && !this._provider && !this._explicitProvider) {
         this._autoSelectDiscoveredProvider({ notify: false });
       }
@@ -709,15 +683,24 @@ export class DuskWallet {
   ): Promise<T> {
     const isInteractive = !PROVIDER_READ_METHODS.has(method);
     if (isInteractive) this._interactiveInFlight++;
+    let failed = false;
     try {
       const result = await this._requestProvider<T>(provider, method, params);
       this._assertCurrentSelection(provider, epoch);
       return result;
     } catch (error) {
+      failed = true;
       this._assertCurrentSelection(provider, epoch);
       throw error;
     } finally {
-      if (isInteractive) this._interactiveInFlight = Math.max(0, this._interactiveInFlight - 1);
+      if (isInteractive) {
+        this._interactiveInFlight = Math.max(0, this._interactiveInFlight - 1);
+        // Only promote after a failed interactive call here; successful callers
+        // (like requestProfiles/disconnect) assert selection and update state first.
+        if (failed && this._interactiveInFlight === 0) {
+          this._maybePromoteFromFallback({ allowIdleGrace: true });
+        }
+      }
     }
   }
 
@@ -727,9 +710,11 @@ export class DuskWallet {
     params: unknown
   ): Promise<T> {
     this._interactiveInFlight++;
+    let failed = false;
     try {
       return await this._requestProvider<T>(provider, "dusk_sendTransaction", params);
     } catch (error) {
+      failed = true;
       // Never mask an unknown-outcome send error with ProviderChangedError:
       // callers rely on DuskWalletOutcomeUnknownError to prevent unsafe retries.
       if (isOutcomeUnknownError(error)) throw error;
@@ -737,7 +722,51 @@ export class DuskWallet {
       throw error;
     } finally {
       this._interactiveInFlight = Math.max(0, this._interactiveInFlight - 1);
+      if (failed && this._interactiveInFlight === 0) {
+        this._maybePromoteFromFallback({ allowIdleGrace: true });
+      }
     }
+  }
+
+  /**
+   * Promote from an unauthorized, auto-attached fallback provider to a discovered
+   * browser extension once no interactive popup flow is in flight.
+   */
+  private _maybePromoteFromFallback(opts: { allowIdleGrace: boolean }): boolean {
+    if (
+      this._destroyed ||
+      this._explicitProvider ||
+      this._fallbackProvider === null ||
+      this._provider !== this._fallbackProvider.provider ||
+      this._fallbackManuallySelected ||
+      this._state.authorized ||
+      this._interactiveInFlight > 0
+    ) {
+      return false;
+    }
+    if (!opts.allowIdleGrace && isWebPopupProvider(this._provider) && this._provider.isBusy) {
+      return false;
+    }
+    const fallbackUuid = this._fallbackProvider.info.uuid;
+    const hasInjectedExtension = Array.from(this._providers.keys()).some((uuid) => uuid !== fallbackUuid);
+    if (!hasInjectedExtension) return false;
+
+    this._providers.delete(fallbackUuid);
+    this._unbindProviderEvents();
+    this._provider = null;
+    this._selectionEpoch++;
+    this._autoSelectDiscoveredProvider({ notify: false });
+    if (this._provider) {
+      this._bindProviderEvents();
+      this._hydrateFromProvider(this._provider, { notify: false });
+      if (this._autoRefresh) {
+        void this.refresh().catch(() => {});
+      }
+    } else {
+      this._syncAvailableProviders({ notify: false });
+    }
+    this._notify();
+    return true;
   }
 
   private _emitAppEvent<E extends keyof DuskProviderEventMap>(
@@ -1025,6 +1054,9 @@ export class DuskWallet {
       this._setDisconnected();
     }
     this._assertCurrentSelection(provider, epoch);
+    if (this._interactiveInFlight === 0) {
+      this._maybePromoteFromFallback({ allowIdleGrace: true });
+    }
     return Boolean(res);
   }
 

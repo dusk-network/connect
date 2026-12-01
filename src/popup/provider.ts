@@ -12,6 +12,7 @@
 
 import { bytesToHex, toBytes } from "../bytes.js";
 import { DuskWalletOutcomeUnknownError, ERROR_CODES, rpcError } from "../errors.js";
+import { normalizeContractId0x } from "../internal/contractId.js";
 import type {
   ChainId,
   DuskNodeChangedPayload,
@@ -67,8 +68,16 @@ export type PopupBlockedContext = {
   connectUrl: string;
   /** RPC method that triggered the popup. */
   method: string;
-  /** Synchronously retries `window.open` when invoked from a user click/tap handler. */
+  /**
+   * Synchronously retries `window.open` when invoked from a user click/tap handler.
+   * Returns `null` without opening a window once `signal` has aborted.
+   */
   open: () => Window | null;
+  /**
+   * Aborted if the blocked-popup wait expires (`popupBlockedTimeoutMs`) or the
+   * provider is destroyed, so dApps can dismiss stale recovery UI immediately.
+   */
+  readonly signal: AbortSignal;
 };
 
 /** Options passed to {@link DuskWebPopupProvider.prepareFromGesture}. */
@@ -105,7 +114,9 @@ export type WebPopupProviderOptions = {
   /**
    * Optional recovery hook invoked when `window.open` returns `null` (e.g., Safari popup blocker
    * after an async gap). Return a freshly opened `Window` (from a user click calling `ctx.open()`)
-   * to continue the pending request, or `null` to fail with `4900` (`popup_blocked`).
+   * to continue the pending request, or `null` without calling `ctx.open()` to reject as a user
+   * cancel (`4001`, `popup_blocked_cancelled`). If `ctx.open()` is blocked again or `ctx.signal`
+   * aborts on timeout, the request fails with `4900` (`popup_blocked`).
    */
   onPopupBlocked?: (ctx: PopupBlockedContext) => Promise<Window | null> | Window | null;
   /**
@@ -199,6 +210,44 @@ function validateAndEncodeBytes(value: unknown, fieldName: string): string {
   throw rpcError(ERROR_CODES.INVALID_PARAMS, `${fieldName} must be a hex/UTF-8 string, Uint8Array, ArrayBuffer, or byte array`);
 }
 
+function validateAndEncodeHexBytes(value: unknown, fieldName: string): string {
+  if (
+    typeof value === "string" ||
+    value instanceof Uint8Array ||
+    value instanceof ArrayBuffer ||
+    Array.isArray(value)
+  ) {
+    try {
+      return "0x" + bytesToHex(toBytes(value)).toLowerCase();
+    } catch (err) {
+      throw rpcError(
+        ERROR_CODES.INVALID_PARAMS,
+        err instanceof Error ? `${fieldName}: ${err.message}` : `${fieldName} is invalid`
+      );
+    }
+  }
+  throw rpcError(ERROR_CODES.INVALID_PARAMS, `${fieldName} must be a hex string, Uint8Array, ArrayBuffer, or byte array`);
+}
+
+function validateAndEncodeContractId(value: unknown, fieldName: string): string {
+  if (
+    typeof value === "string" ||
+    value instanceof Uint8Array ||
+    value instanceof ArrayBuffer ||
+    Array.isArray(value)
+  ) {
+    try {
+      return normalizeContractId0x(value instanceof ArrayBuffer ? new Uint8Array(value) : value);
+    } catch (err) {
+      throw rpcError(
+        ERROR_CODES.INVALID_PARAMS,
+        err instanceof Error ? `${fieldName}: ${err.message}` : `${fieldName} is invalid`
+      );
+    }
+  }
+  throw rpcError(ERROR_CODES.INVALID_PARAMS, `${fieldName} must be 32 bytes (0x + 64 hex chars)`);
+}
+
 function normalizeProfilesFromWire(raw: unknown): DuskProfile[] | null {
   if (!Array.isArray(raw)) return null;
   const out: DuskProfile[] = [];
@@ -255,19 +304,19 @@ function normalizeInteractiveParams(method: string, params: unknown): unknown {
 
   if (method === "dusk_sendTransaction" && isPlainObject(params) && params.kind === "contract_call") {
     const out: Record<string, unknown> = { ...params };
-    if (out.fnArgs !== undefined && typeof out.fnArgs !== "string") {
-      out.fnArgs = validateAndEncodeBytes(out.fnArgs, "fnArgs");
+    if (out.fnArgs !== undefined) {
+      out.fnArgs = validateAndEncodeHexBytes(out.fnArgs, "fnArgs");
     }
-    if (out.contractId !== undefined && typeof out.contractId !== "string") {
-      out.contractId = validateAndEncodeBytes(out.contractId, "contractId");
+    if (out.contractId !== undefined) {
+      out.contractId = validateAndEncodeContractId(out.contractId, "contractId");
     }
     return out;
   }
 
   if (method === "dusk_watchAsset" && isPlainObject(params) && isPlainObject(params.options)) {
     const nextOptions: Record<string, unknown> = { ...params.options };
-    if (nextOptions.contractId !== undefined && typeof nextOptions.contractId !== "string") {
-      nextOptions.contractId = validateAndEncodeBytes(nextOptions.contractId, "options.contractId");
+    if (nextOptions.contractId !== undefined) {
+      nextOptions.contractId = validateAndEncodeContractId(nextOptions.contractId, "options.contractId");
     }
     if (typeof nextOptions.tokenId === "bigint") {
       nextOptions.tokenId = nextOptions.tokenId.toString();
@@ -521,10 +570,15 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
     req.reject(err);
   }
 
-  function makeOutcomeUnknownError(message?: string): DuskWalletOutcomeUnknownError {
+  function makeOutcomeUnknownError(
+    message?: string,
+    req?: Pick<InFlightRequest, "requestId" | "method"> | null
+  ): DuskWalletOutcomeUnknownError {
+    const meta = req ? { requestId: req.requestId, method: req.method } : undefined;
     return new DuskWalletOutcomeUnknownError(
       message ??
-        "Wallet popup disconnected after transaction submission was requested; check wallet activity before retrying."
+        "Lost connection to Dusk Web Wallet after sending your transaction. It may have gone through — check your wallet activity before trying again.",
+      meta ? { data: meta } : undefined
     );
   }
 
@@ -535,7 +589,8 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
       const isUncertain = req.dispatched && POPUP_UNCERTAIN_ON_CLOSE_METHODS.has(req.method);
       const err = isUncertain
         ? makeOutcomeUnknownError(
-            "Timed out awaiting transaction response; check wallet activity before retrying."
+            "Timed out waiting for Dusk Web Wallet after sending your transaction. It may have gone through — check your wallet activity before trying again.",
+            req
           )
         : rpcError(ERROR_CODES.DISCONNECTED, `Dusk Web Wallet ${req.method} timed out`, {
             reason: "request_timeout",
@@ -546,14 +601,17 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
     }, requestTimeoutMs);
   }
 
-  function handleUnexpectedPopupLoss(target: ActiveSession, reason: "popup_closed" | "popup_reloaded"): void {
+  function handleUnexpectedPopupLoss(
+    target: ActiveSession,
+    reason: "popup_closed" | "popup_reloaded" | "wallet_closed"
+  ): void {
     const activeReq = inFlight && inFlight.session === target ? inFlight : null;
     const isUncertainSend =
       activeReq !== null && activeReq.dispatched && POPUP_UNCERTAIN_ON_CLOSE_METHODS.has(activeReq.method);
 
     let err: Error;
     if (isUncertainSend) {
-      err = makeOutcomeUnknownError();
+      err = makeOutcomeUnknownError(undefined, activeReq);
     } else if (!target.ready && reason === "popup_closed") {
       // On real browsers, COOP: same-origin severs the popup handle so popup.closed flips to true
       // before READY arrives (indistinguishable from an instant manual close before load).
@@ -565,19 +623,25 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
       }
       err = rpcError(
         ERROR_CODES.DISCONNECTED,
-        "Dusk Web Wallet popup closed before handshake (check Cross-Origin-Opener-Policy: same-origin-allow-popups or retry)",
+        "Could not reach the Dusk Web Wallet window before handshake (window closed or blocked by Cross-Origin-Opener-Policy: same-origin-allow-popups)",
         { reason: "coop_or_popup_closed" }
       );
     } else if (activeReq !== null && reason === "popup_closed" && activeReq.dispatched) {
       err = rpcError(ERROR_CODES.USER_REJECTED, "User closed the Dusk Web Wallet popup", {
         reason: "popup_closed",
       });
+    } else if (activeReq !== null && reason === "wallet_closed" && activeReq.dispatched) {
+      err = rpcError(ERROR_CODES.USER_REJECTED, "Dusk Web Wallet ended the popup session", {
+        reason: "wallet_closed",
+      });
     } else {
       err = rpcError(
         ERROR_CODES.DISCONNECTED,
         reason === "popup_reloaded"
           ? "Dusk Web Wallet popup reloaded unexpectedly"
-          : "Dusk Web Wallet popup closed",
+          : reason === "wallet_closed"
+            ? "Dusk Web Wallet ended the popup session"
+            : "Dusk Web Wallet popup closed",
         { reason }
       );
     }
@@ -585,7 +649,11 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
     if (activeReq && POPUP_TERMINAL_METHODS.has(activeReq.method)) {
       pendingFlow = {};
     }
-    teardownSession(target, { closePopup: reason === "popup_reloaded", abortError: err });
+    teardownSession(target, {
+      closePopup: reason === "popup_reloaded" || reason === "wallet_closed",
+      ...(reason === "wallet_closed" ? { notifyReason: "session_closed" } : {}),
+      abortError: err,
+    });
     if (activeReq && inFlight === activeReq) {
       settleInFlightError(err);
     }
@@ -700,7 +768,7 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
     }
 
     if (msg.type === "CLOSE") {
-      handleUnexpectedPopupLoss(session, "popup_closed");
+      handleUnexpectedPopupLoss(session, "wallet_closed");
       return;
     }
 
@@ -853,10 +921,13 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
   async function waitForBlockedRecovery(
     pending: InFlightRequest,
     method: string
-  ): Promise<Window | null> {
-    if (!options.onPopupBlocked) return null;
+  ): Promise<{ popup: Window | null; cancelledByUser: boolean }> {
+    if (!options.onPopupBlocked) return { popup: null, cancelledByUser: false };
     let settled = false;
+    let timedOut = false;
+    let attemptedOpen = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    const controller = new AbortController();
     let cancelResolve!: (win: Window | null) => void;
 
     const cancelPromise = new Promise<Window | null>((resolve) => {
@@ -866,6 +937,7 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
       if (settled) return;
       settled = true;
       if (timer !== null) clearTimeout(timer);
+      controller.abort();
       cancelResolve(null);
     };
 
@@ -873,7 +945,14 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
       options.onPopupBlocked!({
         connectUrl,
         method,
-        open: openPopupSync,
+        open: () => {
+          if (controller.signal.aborted || settled || destroyed || inFlight !== pending) {
+            return null;
+          }
+          attemptedOpen = true;
+          return openPopupSync();
+        },
+        signal: controller.signal,
       })
     );
 
@@ -895,6 +974,8 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
       timer = setTimeout(() => {
         if (settled) return;
         settled = true;
+        timedOut = true;
+        controller.abort();
         resolve(null);
       }, popupBlockedTimeoutMs);
     });
@@ -912,12 +993,18 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
             // ignore
           }
         }
-        return null;
+        return { popup: null, cancelledByUser: false };
       }
-      return isPopupAlive(candidate) ? candidate : null;
+      if (isPopupAlive(candidate)) {
+        return { popup: candidate, cancelledByUser: false };
+      }
+      // If the recovery UI resolved null before timeout without retrying `ctx.open()`,
+      // the user dismissed/cancelled the prompt rather than hitting a second browser block.
+      return { popup: null, cancelledByUser: !timedOut && !attemptedOpen };
     } catch (err) {
       settled = true;
       if (timer !== null) clearTimeout(timer);
+      controller.abort();
       delete pending.cancelBlockedWait;
       throw err;
     }
@@ -1003,13 +1090,23 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
       if (!active) {
         teardownSession(session, { closePopup: false });
         let popup = openPopupSync();
+        let cancelledByUser = false;
         if (!popup && options.onPopupBlocked) {
-          popup = await waitForBlockedRecovery(pending, method);
+          const recovered = await waitForBlockedRecovery(pending, method);
+          popup = recovered.popup;
+          cancelledByUser = recovered.cancelledByUser;
         }
         if (destroyed || inFlight !== pending) {
           return await reqPromise;
         }
         if (!popup) {
+          if (cancelledByUser) {
+            throw rpcError(
+              ERROR_CODES.USER_REJECTED,
+              "User cancelled opening the Dusk Web Wallet popup",
+              { reason: "popup_blocked_cancelled" }
+            );
+          }
           throw rpcError(
             ERROR_CODES.DISCONNECTED,
             "Dusk Web Wallet popup was blocked by the browser",
@@ -1105,7 +1202,8 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
       inFlight !== null && inFlight.dispatched && POPUP_UNCERTAIN_ON_CLOSE_METHODS.has(inFlight.method);
     const err = isUncertainSend
       ? makeOutcomeUnknownError(
-          "Dusk Web Wallet provider was destroyed after transaction dispatch; check wallet activity before retrying."
+          "Dusk Web Wallet provider was destroyed after sending your transaction. It may have gone through — check your wallet activity before trying again.",
+          inFlight
         )
       : rpcError(ERROR_CODES.DISCONNECTED, "Dusk Web Wallet provider has been destroyed", {
           reason: "provider_destroyed",
