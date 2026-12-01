@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { expect, it } from "vitest";
 import { hashTypedDataHex } from "./typed-data/index.js";
 import { verifyTypedDataSignature } from "./bls/index.js";
+import { createWebPopupProvider } from "./popup/index.js";
 import * as typedData from "./typed-data/index.js";
 import * as bls from "./bls/index.js";
 import * as shared from "@dusk/typed-data";
@@ -15,6 +16,7 @@ const jsr = JSON.parse(readFileSync(new URL("../jsr.json", import.meta.url), "ut
 it.each([
   ["typed-data", hashTypedDataHex],
   ["bls", verifyTypedDataSignature],
+  ["popup", createWebPopupProvider],
 ])("exports ./%s through both package manifests", (name, entrypoint) => {
   expect(npm.exports[`./${name}`]).toEqual({
     types: `./dist/${name}/index.d.ts`,

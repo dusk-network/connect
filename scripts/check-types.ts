@@ -1,5 +1,16 @@
 // Compile against public exports after building; this file is never executed.
-import { createDuskWallet, createDuskApp, DuskWalletRequestTimeoutError, type DuskProviderCapabilities } from "@dusk/connect";
+import {
+  createDuskWallet,
+  createDuskApp,
+  createWebPopupProvider,
+  createWebPopupProviderDetail,
+  isWebPopupProvider,
+  DuskWalletDisconnectedError,
+  DuskWalletOutcomeUnknownError,
+  DuskWalletRequestTimeoutError,
+  type DuskProviderCapabilities,
+} from "@dusk/connect";
+import { parsePopupEnvelope, encodePopupEnvelope } from "@dusk/connect/popup";
 
 createDuskApp({ pinnedNodeUrl: "https://node.example", wallet: { providerReadTimeoutMs: 20_000 } });
 const timeout: Error = new DuskWalletRequestTimeoutError("dusk_profiles", 20_000);
@@ -39,3 +50,28 @@ advertised.signTypedData = "true";
 advertised.signTypedDataVersions = 1;
 // @ts-expect-error Protocol versions are numbers, not strings.
 advertised.signTypedDataVersions = ["1"];
+
+const webWalletDetail = createWebPopupProviderDetail({
+  connectUrl: "https://wallet.dusk.network/connect.html",
+});
+createDuskWallet({ fallbackProvider: webWalletDetail });
+const webPopup = createWebPopupProvider({
+  connectUrl: "https://wallet.dusk.network/connect.html",
+});
+if (isWebPopupProvider(webPopup)) {
+  webPopup.prepareFromGesture({ keepOpenForFlow: true, expected: { chainId: "dusk:1" } });
+}
+const unknownErr: DuskWalletDisconnectedError = new DuskWalletOutcomeUnknownError();
+void unknownErr;
+const parsed = parsePopupEnvelope(
+  encodePopupEnvelope({
+    protocol: "dusk.connect.popup",
+    v: 1,
+    type: "READY",
+    boot: "0123456789abcdef0123456789abcdef",
+  })
+);
+if (parsed.ok) {
+  const _t: string = parsed.msg.type;
+  void _t;
+}

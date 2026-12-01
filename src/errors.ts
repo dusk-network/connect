@@ -15,6 +15,7 @@ export const ERROR_CODES = {
   UNAUTHORIZED: 4100,
   UNSUPPORTED: 4200,
   DISCONNECTED: 4900,
+  REQUEST_PENDING: -32002,
   INTERNAL: -32603,
   INVALID_PARAMS: -32602,
   METHOD_NOT_FOUND: -32601,
@@ -64,33 +65,64 @@ export class DuskWalletRequestTimeoutError extends DuskSdkError {
 
 /** Raised when a provider does not support the requested method. */
 export class DuskWalletUnsupportedMethodError extends DuskSdkError {
-  constructor(message = "Dusk Wallet does not support this method") {
-    super(message, { code: ERROR_CODES.UNSUPPORTED });
+  constructor(
+    message = "Dusk Wallet does not support this method",
+    opts?: { data?: unknown; cause?: unknown }
+  ) {
+    super(message, { code: ERROR_CODES.UNSUPPORTED, ...opts });
     this.name = "DuskWalletUnsupportedMethodError";
   }
 }
 
 /** Raised when an origin is not connected or the wallet is locked. */
 export class DuskWalletUnauthorizedError extends DuskSdkError {
-  constructor(message = "Dusk Wallet is locked or the site is not connected") {
-    super(message, { code: ERROR_CODES.UNAUTHORIZED });
+  constructor(
+    message = "Dusk Wallet is locked or the site is not connected",
+    opts?: { data?: unknown; cause?: unknown }
+  ) {
+    super(message, { code: ERROR_CODES.UNAUTHORIZED, ...opts });
     this.name = "DuskWalletUnauthorizedError";
   }
 }
 
 /** Raised when the user rejects a wallet prompt. */
 export class DuskWalletUserRejectedError extends DuskSdkError {
-  constructor(message = "User rejected the request") {
-    super(message, { code: ERROR_CODES.USER_REJECTED });
+  constructor(
+    message = "User rejected the request",
+    opts?: { data?: unknown; cause?: unknown }
+  ) {
+    super(message, { code: ERROR_CODES.USER_REJECTED, ...opts });
     this.name = "DuskWalletUserRejectedError";
   }
 }
 
 /** Raised when the selected provider disconnects. */
 export class DuskWalletDisconnectedError extends DuskSdkError {
-  constructor(message = "Dusk Wallet provider is disconnected") {
-    super(message, { code: ERROR_CODES.DISCONNECTED });
+  constructor(
+    message = "Dusk Wallet provider is disconnected",
+    opts?: { data?: unknown; cause?: unknown }
+  ) {
+    super(message, { code: ERROR_CODES.DISCONNECTED, ...opts });
     this.name = "DuskWalletDisconnectedError";
+  }
+}
+
+/**
+ * Raised when a transaction submission transport drops after dispatch so the
+ * on-chain outcome is unknown. Callers MUST NOT auto-retry without checking
+ * wallet activity or the explorer first.
+ */
+export class DuskWalletOutcomeUnknownError extends DuskWalletDisconnectedError {
+  constructor(
+    message = "Transaction outcome is unknown because the wallet transport disconnected after dispatch; check wallet activity before retrying.",
+    opts?: { data?: unknown; cause?: unknown }
+  ) {
+    const data =
+      opts?.data && typeof opts.data === "object" && !Array.isArray(opts.data)
+        ? { reason: "outcome_unknown", ...(opts.data as Record<string, unknown>) }
+        : { reason: "outcome_unknown" };
+    super(message, { ...opts, data });
+    this.name = "DuskWalletOutcomeUnknownError";
   }
 }
 

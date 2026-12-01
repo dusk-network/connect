@@ -7,7 +7,8 @@
     "./testing": "./src/testing.ts",
     "./ui": "./src/ui.ts",
     "./typed-data": "./src/typed-data/index.ts",
-    "./bls": "./src/bls/index.ts"
+    "./bls": "./src/bls/index.ts",
+    "./popup": "./src/popup/index.ts"
   },
   "imports": {
     "@dusk/typed-data": "jsr:@dusk/typed-data@0.1.0-rc.0"

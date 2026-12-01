@@ -7,9 +7,20 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- Added cross-origin web-wallet popup `window.postMessage` transport (`dusk.connect.popup` v1): `createWebPopupProvider`, `createWebPopupProviderDetail`, `isWebPopupProvider`, and the `@dusk/connect/popup` wire-protocol codec subpath [#68].
+- Added `DuskWalletOutcomeUnknownError` (subclass of `DuskWalletDisconnectedError`, `code: 4900`, `data: { reason: "outcome_unknown" }`) so dApps can distinguish uncertain post-dispatch sends from safe-to-retry disconnects [#68].
+- Added `DuskWalletOptions.fallbackProvider` so dApps can opt into web-wallet popup fallback only when no browser extension is installed and no unmatched preference is set, upgrading automatically if an extension arrives while idle and never persisting fallback RDNS into `rememberLastUsedProvider` [#68].
+- Added `ERROR_CODES.REQUEST_PENDING` (`-32002`) [#68].
+
 ### Changed
 
 - Made the connect modal's Copy button say Copied for 1.5 s, in place of the hint below it.
+
+### Fixed
+
+- Preserved structured provider error `data` (such as `{ reason: "outcome_unknown" }` on `4900`) when `DuskWallet` translates provider errors into typed SDK error subclasses [#68].
 
 ## [0.3.0] - 2026-11-02
 
