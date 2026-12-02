@@ -302,22 +302,33 @@ function normalizeInteractiveParams(method: string, params: unknown): unknown {
     return params;
   }
 
-  if (method === "dusk_sendTransaction" && isPlainObject(params) && params.kind === "contract_call") {
-    const out: Record<string, unknown> = { ...params };
-    if (out.fnArgs !== undefined) {
-      out.fnArgs = validateAndEncodeHexBytes(out.fnArgs, "fnArgs");
+  if (method === "dusk_sendTransaction") {
+    if (!isPlainObject(params)) {
+      throw rpcError(ERROR_CODES.INVALID_PARAMS, "dusk_sendTransaction requires a transaction parameter object");
     }
-    if (out.contractId !== undefined) {
+    if (params.kind !== "transfer" && params.kind !== "contract_call") {
+      throw rpcError(
+        ERROR_CODES.INVALID_PARAMS,
+        'dusk_sendTransaction requires kind "transfer" or "contract_call"'
+      );
+    }
+    if (params.kind === "contract_call") {
+      const out: Record<string, unknown> = { ...params };
       out.contractId = validateAndEncodeContractId(out.contractId, "contractId");
+      if (out.fnArgs !== undefined) {
+        out.fnArgs = validateAndEncodeHexBytes(out.fnArgs, "fnArgs");
+      }
+      return out;
     }
-    return out;
+    return params;
   }
 
-  if (method === "dusk_watchAsset" && isPlainObject(params) && isPlainObject(params.options)) {
-    const nextOptions: Record<string, unknown> = { ...params.options };
-    if (nextOptions.contractId !== undefined) {
-      nextOptions.contractId = validateAndEncodeContractId(nextOptions.contractId, "options.contractId");
+  if (method === "dusk_watchAsset") {
+    if (!isPlainObject(params) || !isPlainObject(params.options)) {
+      throw rpcError(ERROR_CODES.INVALID_PARAMS, "dusk_watchAsset requires { type, options }");
     }
+    const nextOptions: Record<string, unknown> = { ...params.options };
+    nextOptions.contractId = validateAndEncodeContractId(nextOptions.contractId, "options.contractId");
     if (typeof nextOptions.tokenId === "bigint") {
       nextOptions.tokenId = nextOptions.tokenId.toString();
     }
@@ -577,7 +588,7 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
     const meta = req ? { requestId: req.requestId, method: req.method } : undefined;
     return new DuskWalletOutcomeUnknownError(
       message ??
-        "Lost connection to Dusk Web Wallet after sending your transaction. It may have gone through — check your wallet activity before trying again.",
+        "Lost connection to Dusk Web Wallet after requesting your transaction. If you approved it, it may have gone through — check your wallet activity before trying again.",
       meta ? { data: meta } : undefined
     );
   }
@@ -589,7 +600,7 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
       const isUncertain = req.dispatched && POPUP_UNCERTAIN_ON_CLOSE_METHODS.has(req.method);
       const err = isUncertain
         ? makeOutcomeUnknownError(
-            "Timed out waiting for Dusk Web Wallet after sending your transaction. It may have gone through — check your wallet activity before trying again.",
+            "Timed out waiting for Dusk Web Wallet after requesting your transaction. If you approved it, it may have gone through — check your wallet activity before trying again.",
             req
           )
         : rpcError(ERROR_CODES.DISCONNECTED, `Dusk Web Wallet ${req.method} timed out`, {
@@ -623,7 +634,7 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
       }
       err = rpcError(
         ERROR_CODES.DISCONNECTED,
-        "Could not reach the Dusk Web Wallet window before handshake (window closed or blocked by Cross-Origin-Opener-Policy: same-origin-allow-popups)",
+        "Could not reach the Dusk Web Wallet window before handshake (window closed or blocked by Cross-Origin-Opener-Policy; dApp must serve same-origin-allow-popups)",
         { reason: "coop_or_popup_closed" }
       );
     } else if (activeReq !== null && reason === "popup_closed" && activeReq.dispatched) {
@@ -1202,7 +1213,7 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
       inFlight !== null && inFlight.dispatched && POPUP_UNCERTAIN_ON_CLOSE_METHODS.has(inFlight.method);
     const err = isUncertainSend
       ? makeOutcomeUnknownError(
-          "Dusk Web Wallet provider was destroyed after sending your transaction. It may have gone through — check your wallet activity before trying again.",
+          "Dusk Web Wallet provider was destroyed after requesting your transaction. If you approved it, it may have gone through — check your wallet activity before trying again.",
           inFlight
         )
       : rpcError(ERROR_CODES.DISCONNECTED, "Dusk Web Wallet provider has been destroyed", {

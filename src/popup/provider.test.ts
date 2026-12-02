@@ -1064,6 +1064,31 @@ describe("DuskWallet fallbackProvider lifecycle & outcome_unknown preservation",
         params: { type: "DRC20", options: { contractId: "0x" + "11".repeat(31) } },
       })
     ).rejects.toMatchObject({ code: ERROR_CODES.INVALID_PARAMS });
+    // Fail-closed on array-wrapped, missing/unknown kind, or missing contractId shapes too.
+    await expect(
+      pClose.request({
+        method: "dusk_sendTransaction",
+        params: [{ kind: "contract_call", contractId: new Array(31).fill(1), fnArgs: "not hex <x>" }],
+      })
+    ).rejects.toMatchObject({ code: ERROR_CODES.INVALID_PARAMS });
+    await expect(
+      pClose.request({
+        method: "dusk_sendTransaction",
+        params: { contractId: "0x" + "11".repeat(32), fnArgs: "0x" },
+      })
+    ).rejects.toMatchObject({ code: ERROR_CODES.INVALID_PARAMS });
+    await expect(
+      pClose.request({
+        method: "dusk_sendTransaction",
+        params: { kind: "contract_call", fnName: "deposit", fnArgs: "0x" },
+      })
+    ).rejects.toMatchObject({ code: ERROR_CODES.INVALID_PARAMS });
+    await expect(
+      pClose.request({
+        method: "dusk_watchAsset",
+        params: [{ type: "DRC20", options: { contractId: "0x" + "11".repeat(32) } }],
+      })
+    ).rejects.toMatchObject({ code: ERROR_CODES.INVALID_PARAMS });
     expect(envClose.popups.length).toBe(beforeInvalid);
     pClose.destroy();
 
