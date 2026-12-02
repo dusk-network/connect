@@ -666,29 +666,23 @@ Example (served from your own site):
 
 ## Web Wallet popup transport (`@dusk/connect/popup`)
 
-For users who do not have a Dusk browser extension installed (onboarding users,
-mobile Safari, or extension-restricted corporate browsers), `@dusk/connect`
-provides a cross-origin top-level popup `window.postMessage` transport
-(`dusk.connect.popup` v1):
+For users without a Dusk browser extension (onboarding, mobile Safari, or
+extension-restricted browsers), `@dusk/connect` provides a cross-origin popup
+`window.postMessage` transport (`dusk.connect.popup` v1):
 
 ```ts
-import {
-  createDuskWallet,
-  createWebPopupProviderDetail,
-  isWebPopupProvider,
-} from "@dusk/connect";
+import { createDuskWallet, createWebPopupProviderDetail, isWebPopupProvider } from "@dusk/connect";
 
 const wallet = createDuskWallet({
   fallbackProvider: createWebPopupProviderDetail({
     connectUrl: "https://wallet.dusk.network/connect.html",
-    // Optional recovery hook if Safari blocks window.open() after an async gap
     onPopupBlocked: ({ open, signal }) => showContinueButtonAndReturnWindow(open, signal),
   }),
 });
 
 await wallet.ready(); // 0 popups; uses an installed extension first if present
 
-// Inside a click/tap handler that does async pre-flight work before sending:
+// Inside a click/tap handler before async pre-flight work or multi-step flows:
 if (isWebPopupProvider(wallet.provider)) {
   wallet.provider.prepareFromGesture({ keepOpenForFlow: true });
 }
@@ -696,28 +690,19 @@ await wallet.connect();
 await wallet.sendTransfer({ privacy: "public", to: "...", amount: "1000000000" });
 ```
 
-### Host dApp requirements for popup transport
+### Host dApp requirements
 
-- **COOP header:** Serve `Cross-Origin-Opener-Policy: same-origin-allow-popups`
-  (or omit COOP). Serving `Cross-Origin-Opener-Policy: same-origin` severs
-  `window.opener` and prevents the `READY` handshake (surfaced as `4900` with
-  `data.reason === "coop_or_popup_closed"` or `"coop_or_handshake_timeout"` and
-  reported via `onCoopMismatch`).
-- **Framing protection:** Serve `X-Frame-Options: DENY` and
-  `Content-Security-Policy: frame-ancestors 'none'` — the standalone web wallet
-  rejects requests opened from framed dApps.
-- **Multi-step flows:** Non-terminal responses (`dusk_requestProfiles`,
-  `dusk_switchNetwork`) keep the popup open briefly (`flowGraceMs`, default
-  `5000` ms) so an immediately chained `switchChain` or `sendTransaction` reuses
-  the live popup; call `prepareFromGesture({ keepOpenForFlow: true })` inside
-  the user's click handler when async work runs *before* the first request.
-- **Retry safety:** If the popup closes, reloads, times out, or is destroyed
-  after `dusk_sendTransaction` is dispatched, the provider rejects with
-  `DuskWalletOutcomeUnknownError` (`code: 4900`, `data: { reason: "outcome_unknown", requestId, method }`),
-  never `4100`. Check wallet activity or the explorer before retrying.
-- **Wire protocol:** Wallet implementers can import the canonical JSON-string
-  envelope codec (`encodePopupEnvelope`, `parsePopupEnvelope`, origin policy,
-  and constants) from `@dusk/connect/popup`.
+- **COOP:** Serve `Cross-Origin-Opener-Policy: same-origin-allow-popups` (or
+  omit COOP). `COOP: same-origin` severs `window.opener` and rejects with `4900`
+  (`data.reason === "coop_or_popup_closed"` or `"coop_or_handshake_timeout"`).
+- **Framing:** Serve `X-Frame-Options: DENY` and `frame-ancestors 'none'` — the
+  web wallet rejects framed openers.
+- **Retry safety:** Post-dispatch popup loss on `dusk_sendTransaction` rejects
+  with `DuskWalletOutcomeUnknownError` (`code: 4900`,
+  `data: { reason: "outcome_unknown", requestId, method }`), never `4100`. Check
+  wallet activity before retrying.
+- **Wire codec:** Import `encodePopupEnvelope`, `parsePopupEnvelope`, origin
+  policy, and constants from `@dusk/connect/popup`.
 
 ## Build
 

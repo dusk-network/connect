@@ -389,7 +389,7 @@ export class DuskWallet {
 
     this._stopDiscovery = subscribeDuskProviders((detail) => {
       if (!this._registerDiscoveredProvider(detail, { notify: false })) return;
-      if (this._maybePromoteFromFallback({ allowIdleGrace: false })) return;
+      if (this._maybePromoteFromFallback()) return;
       if (this._readySettled && !this._provider && !this._explicitProvider) {
         this._autoSelectDiscoveredProvider({ notify: false });
       }
@@ -695,11 +695,7 @@ export class DuskWallet {
     } finally {
       if (isInteractive) {
         this._interactiveInFlight = Math.max(0, this._interactiveInFlight - 1);
-        // Only promote after a failed interactive call here; successful callers
-        // (like requestProfiles/disconnect) assert selection and update state first.
-        if (failed && this._interactiveInFlight === 0) {
-          this._maybePromoteFromFallback({ allowIdleGrace: true });
-        }
+        if (failed && this._interactiveInFlight === 0) this._maybePromoteFromFallback();
       }
     }
   }
@@ -715,24 +711,18 @@ export class DuskWallet {
       return await this._requestProvider<T>(provider, "dusk_sendTransaction", params);
     } catch (error) {
       failed = true;
-      // Never mask an unknown-outcome send error with ProviderChangedError:
-      // callers rely on DuskWalletOutcomeUnknownError to prevent unsafe retries.
+      // Never mask an unknown-outcome send error with ProviderChangedError.
       if (isOutcomeUnknownError(error)) throw error;
       this._assertCurrentSelection(provider, epoch);
       throw error;
     } finally {
       this._interactiveInFlight = Math.max(0, this._interactiveInFlight - 1);
-      if (failed && this._interactiveInFlight === 0) {
-        this._maybePromoteFromFallback({ allowIdleGrace: true });
-      }
+      if (failed && this._interactiveInFlight === 0) this._maybePromoteFromFallback();
     }
   }
 
-  /**
-   * Promote from an unauthorized, auto-attached fallback provider to a discovered
-   * browser extension once no interactive popup flow is in flight.
-   */
-  private _maybePromoteFromFallback(opts: { allowIdleGrace: boolean }): boolean {
+  /** Promote an idle, unauthorized auto-fallback to a discovered browser extension. */
+  private _maybePromoteFromFallback(): boolean {
     if (
       this._destroyed ||
       this._explicitProvider ||
@@ -740,16 +730,13 @@ export class DuskWallet {
       this._provider !== this._fallbackProvider.provider ||
       this._fallbackManuallySelected ||
       this._state.authorized ||
-      this._interactiveInFlight > 0
+      this._interactiveInFlight > 0 ||
+      (isWebPopupProvider(this._provider) && this._provider.isBusy)
     ) {
       return false;
     }
-    if (!opts.allowIdleGrace && isWebPopupProvider(this._provider) && this._provider.isBusy) {
-      return false;
-    }
     const fallbackUuid = this._fallbackProvider.info.uuid;
-    const hasInjectedExtension = Array.from(this._providers.keys()).some((uuid) => uuid !== fallbackUuid);
-    if (!hasInjectedExtension) return false;
+    if (!Array.from(this._providers.keys()).some((uuid) => uuid !== fallbackUuid)) return false;
 
     this._providers.delete(fallbackUuid);
     this._unbindProviderEvents();
@@ -759,9 +746,7 @@ export class DuskWallet {
     if (this._provider) {
       this._bindProviderEvents();
       this._hydrateFromProvider(this._provider, { notify: false });
-      if (this._autoRefresh) {
-        void this.refresh().catch(() => {});
-      }
+      if (this._autoRefresh) void this.refresh().catch(() => {});
     } else {
       this._syncAvailableProviders({ notify: false });
     }
@@ -1054,9 +1039,7 @@ export class DuskWallet {
       this._setDisconnected();
     }
     this._assertCurrentSelection(provider, epoch);
-    if (this._interactiveInFlight === 0) {
-      this._maybePromoteFromFallback({ allowIdleGrace: true });
-    }
+    if (this._interactiveInFlight === 0) this._maybePromoteFromFallback();
     return Boolean(res);
   }
 
