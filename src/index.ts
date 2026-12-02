@@ -35,6 +35,19 @@ export {
 } from "./discovery.js";
 export * from "./wallet.js";
 export * from "./app.js";
+export {
+  DEFAULT_POPUP_FEATURES,
+  DEFAULT_WEB_WALLET_NAME,
+  DEFAULT_WEB_WALLET_RDNS,
+  createWebPopupProvider,
+  createWebPopupProviderDetail,
+  isWebPopupProvider,
+  type DuskWebPopupProvider,
+  type PopupBlockedContext,
+  type PrepareFromGestureOptions,
+  type WebPopupProviderOptions,
+} from "./popup/provider.js";
+export type { PopupExpectedContext } from "./popup/protocol.js";
 
 // Optional helper
 export * from "./ensureChain.js";

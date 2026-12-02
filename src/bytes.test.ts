@@ -29,8 +29,12 @@ describe("byte helpers", () => {
     expect([...toBytes(null)]).toEqual([]);
   });
 
-  it("rejects invalid hex or unsupported encodings", () => {
+  it("rejects invalid hex, out-of-range byte arrays, or unsupported encodings", () => {
     expect(() => hexToBytes("0xz1")).toThrow(/invalid hex/i);
+    expect(() => toBytes([256])).toThrow(RangeError);
+    expect(() => toBytes([-1])).toThrow(RangeError);
+    expect(() => toBytes([1.5])).toThrow(RangeError);
+    expect(() => bytesToHex([0, 256])).toThrow(RangeError);
     expect(() => toBytes({ nope: true })).toThrow(/unsupported byte encoding/i);
   });
 });

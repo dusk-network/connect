@@ -1,0 +1,600 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import {
+  DuskWalletDisconnectedError,
+  DuskWalletOutcomeUnknownError,
+  DuskWalletUnauthorizedError,
+  DuskWalletUnsupportedMethodError,
+  DuskWalletUserRejectedError,
+  ERROR_CODES,
+} from "../errors.js";
+import { DUSK_SELECTED_PROVIDER_STORAGE_KEY } from "../discovery.js";
+import { createMockProvider, createMockProviderInfo } from "../test/mocks.js";
+import { createDuskWallet } from "../wallet.js";
+import {
+  POPUP_PROTOCOL_ID,
+  POPUP_PROTOCOL_VERSION,
+  encodePopupEnvelope,
+  parsePopupEnvelope,
+  randomHex16,
+  type PopupEnvelope,
+  type PopupReqMessage,
+  type PopupWalletStateHint,
+} from "./protocol.js";
+import {
+  createWebPopupProvider,
+  createWebPopupProviderDetail,
+  isWebPopupProvider,
+  type WebPopupProviderOptions,
+} from "./provider.js";
+
+const WALLET_ORIGIN = "https://wallet.dusk.network";
+const CONNECT_URL = `${WALLET_ORIGIN}/connect.html`;
+const DAPP_ORIGIN = "https://bridge.dusk.network";
+const ACCOUNT = "2Z8mTestAccount1111111111111111111111111111111111111111111111111";
+const BASE = { protocol: POPUP_PROTOCOL_ID, v: POPUP_PROTOCOL_VERSION } as const;
+const flush = () => Promise.resolve().then(() => Promise.resolve());
+
+type FakePopup = {
+  closed: boolean;
+  sent: Array<{ raw: unknown; targetOrigin: string }>;
+  postMessage: (data: unknown, targetOrigin: string) => void;
+  close: () => void;
+  focus: () => void;
+};
+
+const disposers: Array<() => void> = [];
+afterEach(() => {
+  while (disposers.length) disposers.pop()!();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+function createEnv(opts: { blockPopups?: boolean } = {}) {
+  const listeners = new Map<string, Set<(event: any) => void>>();
+  const popups: FakePopup[] = [];
+  let blockPopups = opts.blockPopups === true;
+
+  const hostWin: any = {
+    location: { origin: DAPP_ORIGIN },
+    addEventListener(type: string, fn: (event: any) => void) {
+      let set = listeners.get(type);
+      if (!set) listeners.set(type, (set = new Set()));
+      set.add(fn);
+    },
+    removeEventListener: (type: string, fn: (event: any) => void) => listeners.get(type)?.delete(fn),
+    open() {
+      if (blockPopups) return null;
+      const popup: FakePopup = {
+        closed: false,
+        sent: [],
+        postMessage: (raw, targetOrigin) => popup.sent.push({ raw, targetOrigin }),
+        close: () => {
+          popup.closed = true;
+        },
+        focus: () => {},
+      };
+      popups.push(popup);
+      return popup;
+    },
+  };
+
+  const dispatch = (popup: FakePopup | object, data: unknown, overrides: { origin?: string; ports?: unknown[] } = {}) => {
+    const event = { origin: overrides.origin ?? WALLET_ORIGIN, source: popup, data, ports: overrides.ports ?? [] };
+    for (const fn of [...(listeners.get("message") ?? [])]) fn(event);
+  };
+  const send = (popup: FakePopup, env: PopupEnvelope, origin = WALLET_ORIGIN) =>
+    dispatch(popup, encodePopupEnvelope(env), { origin });
+
+  const env = {
+    hostWin: hostWin as Window,
+    popups,
+    setBlockPopups: (next: boolean) => {
+      blockPopups = next;
+    },
+    dispatch,
+    send,
+    listenerCount: (type: string) => listeners.get(type)?.size ?? 0,
+    ready(popup: FakePopup, boot = randomHex16()) {
+      send(popup, { ...BASE, type: "READY", boot });
+      return boot;
+    },
+    replyOk(popup: FakePopup, boot: string, req: PopupReqMessage, result: unknown, state?: PopupWalletStateHint) {
+      send(popup, { ...BASE, type: "RES", boot, sessionId: req.sessionId, requestId: req.requestId, ok: true, result, ...(state ? { state } : {}) });
+    },
+    replyErr(popup: FakePopup, boot: string, req: PopupReqMessage, code: number, message: string) {
+      send(popup, { ...BASE, type: "RES", boot, sessionId: req.sessionId, requestId: req.requestId, ok: false, error: { code, message } });
+    },
+    makeProvider(extra: Partial<WebPopupProviderOptions> = {}) {
+      const p = createWebPopupProvider({ connectUrl: CONNECT_URL, windowRef: hostWin as Window, ...extra });
+      disposers.push(() => p.destroy());
+      return p;
+    },
+  };
+  return env;
+}
+
+function lastReq(popup: FakePopup): PopupReqMessage {
+  const last = popup.sent.at(-1);
+  if (!last) throw new Error("No message sent to popup");
+  expect(last.targetOrigin).toBe(WALLET_ORIGIN);
+  const parsed = parsePopupEnvelope(last.raw);
+  if (!parsed.ok || parsed.msg.type !== "REQ") throw new Error(`Expected REQ, got ${JSON.stringify(parsed)}`);
+  return parsed.msg;
+}
+
+const isOutcomeUnknown = (err: unknown, expected?: { requestId?: string; method?: string }) =>
+  err instanceof DuskWalletOutcomeUnknownError &&
+  err instanceof DuskWalletDisconnectedError &&
+  err.code === ERROR_CODES.DISCONNECTED &&
+  (err.data as any)?.reason === "outcome_unknown" &&
+  (expected?.requestId === undefined || (err.data as any)?.requestId === expected.requestId) &&
+  (expected?.method === undefined || (err.data as any)?.method === expected.method);
+
+async function finishRpc(
+  env: ReturnType<typeof createEnv>,
+  popup: FakePopup,
+  result: unknown,
+  state?: PopupWalletStateHint,
+  existingBoot?: string
+) {
+  const boot = existingBoot ?? env.ready(popup);
+  await flush();
+  const req = lastReq(popup);
+  env.replyOk(popup, boot, req, result, state);
+  return { boot, req };
+}
+
+describe("createWebPopupProvider", () => {
+  it("opens 0 popups for local reads, rejects unsupported node reads (4200), and blocks invalid params before window.open", async () => {
+    const env = createEnv();
+    const provider = env.makeProvider();
+
+    expect(isWebPopupProvider(provider) && provider.isDusk && provider.isConnected() && !provider.isAuthorized).toBe(true);
+    expect(provider.chainId).toBeNull();
+    expect(provider.profiles).toEqual([]);
+
+    const caps = await provider.request<any>({ method: "dusk_getCapabilities" });
+    expect(caps.provider).toBe("dusk-web-popup");
+    expect(caps.chainId ?? caps.nodeUrl ?? caps.walletVersion).toBeUndefined();
+    expect(caps.limits.maxFnNameChars).toBe(64);
+    expect(await provider.request({ method: "dusk_chainId" })).toBeNull();
+    expect(await provider.request({ method: "dusk_profiles" })).toEqual([]);
+
+    for (const m of ["dusk_getPublicBalance", "dusk_estimateGas"]) {
+      await expect(provider.request({ method: m })).rejects.toMatchObject({ code: ERROR_CODES.UNSUPPORTED });
+    }
+    for (const m of ["DUSK_UI_RECOVERY_PHRASE", "DUSK_UI_UNLOCK", "DUSK_PENDING_DECISION", "eth_accounts"]) {
+      await expect(provider.request({ method: m })).rejects.toMatchObject({ code: ERROR_CODES.METHOD_NOT_FOUND });
+    }
+
+    for (const req of [
+      { method: "dusk_switchNetwork", params: [{ nodeUrl: "https://evil.example" }] },
+      { method: "dusk_switchNetwork", params: [{ chainId: "dusk:999" }] },
+      { method: "dusk_signMessage", params: { message: [0, 256] } },
+      { method: "dusk_signMessage", params: { message: [-1] } },
+      { method: "dusk_sendTransaction", params: [{ kind: "contract_call", contractId: new Array(31).fill(1), fnArgs: "not hex" }] },
+      { method: "dusk_sendTransaction", params: { contractId: "0x" + "11".repeat(32), fnArgs: "0x" } },
+      { method: "dusk_sendTransaction", params: { kind: "contract_call", fnName: "deposit", fnArgs: "0x" } },
+      { method: "dusk_sendTransaction", params: { kind: "contract_call", contractId: "0x" + "11".repeat(32), fnArgs: "not hex <x>" } },
+      { method: "dusk_sendTransaction", params: { kind: "contract_call", contractId: new Array(31).fill(1), fnArgs: "0xdeadbeef" } },
+      { method: "dusk_watchAsset", params: { type: "DRC20", options: { contractId: "0x" + "11".repeat(31) } } },
+      { method: "dusk_watchAsset", params: [{ type: "DRC20", options: { contractId: "0x" + "11".repeat(32) } }] },
+    ]) {
+      await expect(provider.request(req)).rejects.toMatchObject({ code: ERROR_CODES.INVALID_PARAMS });
+    }
+    expect(env.popups).toHaveLength(0);
+  });
+
+  it("preserves expected across multi-step flows and reopened popups, answers PING/PONG, and returns plain objects", async () => {
+    const env = createEnv();
+    const provider = env.makeProvider();
+    const profile = { profileId: "profile-0", account: ACCOUNT };
+
+    expect(provider.prepareFromGesture({ keepOpenForFlow: true, expected: { chainId: "dusk:1", account: ACCOUNT } })).toBe(true);
+    const p1 = env.popups[0]!;
+
+    const connectP = provider.request<any[]>({ method: "dusk_requestProfiles" });
+    const { boot: boot1, req: r1 } = await finishRpc(env, p1, [profile], {
+      authorized: true,
+      walletVersion: "0.4.1",
+      chainId: "dusk:2",
+      nodeUrl: "https://testnet.nodes.dusk.network",
+      networkName: "Testnet",
+      profiles: [profile],
+    });
+    expect(r1.expected).toBeUndefined();
+    expect("keepOpen" in r1).toBe(false);
+    const connectRes = await connectP;
+    expect(connectRes).toEqual([profile]);
+    expect(Object.getPrototypeOf(connectRes[0])).toBe(Object.prototype);
+    expect(p1.closed).toBe(false);
+    expect((await provider.request<any>({ method: "dusk_getCapabilities" })).walletVersion).toBe("0.4.1");
+
+    const switchP = provider.request({ method: "dusk_switchNetwork", params: [{ chainId: "dusk:1" }] });
+    const { req: r2 } = await finishRpc(
+      env,
+      p1,
+      null,
+      { authorized: true, chainId: "dusk:1", nodeUrl: "https://nodes.dusk.network", networkName: "Mainnet" },
+      boot1
+    );
+    expect(r2.expected).toBeUndefined();
+    expect(await switchP).toBeNull();
+
+    // Reopening after prepared popup closes still preserves expected & normalizes bytes
+    p1.close();
+    const sendP = provider.request<any>({
+      method: "dusk_sendTransaction",
+      params: { kind: "contract_call", privacy: "public", contractId: new Uint8Array(32).fill(0xab), fnName: "deposit", fnArgs: new Uint8Array([1, 2, 3, 4]) },
+    });
+    const p2 = env.popups[1]!;
+    const boot2 = env.ready(p2);
+    await flush();
+    const r3 = lastReq(p2);
+    expect(r3.expected).toEqual({ chainId: "dusk:1", account: ACCOUNT });
+    expect(r3.params).toMatchObject({ contractId: "0x" + "ab".repeat(32), fnArgs: "0x01020304" });
+
+    const nonce = randomHex16();
+    env.send(p2, { ...BASE, type: "PING", boot: boot2, sessionId: r3.sessionId, requestId: r3.requestId, nonce });
+    const pong = parsePopupEnvelope(p2.sent[1]!.raw);
+    expect(pong.ok && pong.msg.type === "PONG" && pong.msg.nonce === nonce).toBe(true);
+    expect(p2.sent[1]!.targetOrigin).toBe(WALLET_ORIGIN);
+
+    env.replyOk(p2, boot2, r3, { hash: "0xdeadbeef", nonce: "7" });
+    const txRes = await sendP;
+    expect(txRes).toEqual({ hash: "0xdeadbeef", nonce: "7" });
+    expect(Object.getPrototypeOf(txRes)).toBe(Object.prototype);
+    expect(p2.closed).toBe(true);
+  });
+
+  it("closes immediately after plain connect, lets connect listeners start another RPC, and auto-pins send context", async () => {
+    const env = createEnv();
+    const provider = env.makeProvider();
+    let followUpP: Promise<unknown> | null = null;
+    provider.on("connect", () => {
+      followUpP = provider.request({ method: "dusk_switchNetwork", params: [{ chainId: "dusk:1" }] });
+    });
+
+    const connectP = provider.request({ method: "dusk_requestProfiles" });
+    await finishRpc(env, env.popups[0]!, [{ profileId: "p0", account: ACCOUNT }], { authorized: true, chainId: "dusk:2" });
+    await connectP;
+    expect(env.popups[0]!.closed).toBe(true);
+    expect(followUpP).not.toBeNull();
+
+    await finishRpc(env, env.popups[1]!, null, { authorized: true, chainId: "dusk:1" });
+    expect(await followUpP).toBeNull();
+    expect(env.popups[1]!.closed).toBe(true);
+
+    const sendP = provider.request({ method: "dusk_sendTransaction", params: { kind: "transfer", privacy: "public", to: ACCOUNT, amount: "10" } });
+    const { req: r3 } = await finishRpc(env, env.popups[2]!, { hash: "0x1", nonce: "0" });
+    expect(r3.expected).toEqual({ chainId: "dusk:1", account: ACCOUNT });
+    await sendP;
+  });
+
+  it("rejects spoofed READY, PING, and RES envelopes and fails closed with outcome_unknown on reload", async () => {
+    const env = createEnv();
+    const provider = env.makeProvider();
+    const reqP = provider.request({ method: "dusk_sendTransaction", params: { kind: "transfer", privacy: "public", to: ACCOUNT, amount: "100" } });
+    const popup = env.popups[0]!;
+
+    env.send(popup, { ...BASE, type: "READY", boot: randomHex16() }, "https://evil.example");
+    env.dispatch({ fake: true }, encodePopupEnvelope({ ...BASE, type: "READY", boot: randomHex16() }));
+    env.dispatch(popup, encodePopupEnvelope({ ...BASE, type: "READY", boot: randomHex16() }), { ports: [{}] });
+    env.dispatch(popup, { ...BASE, type: "READY", boot: randomHex16() });
+    await flush();
+    expect(popup.sent).toHaveLength(0);
+
+    const realBoot = env.ready(popup);
+    await flush();
+    const req = lastReq(popup);
+
+    for (const [override, opts] of [
+      [{ boot: randomHex16() }, {}],
+      [{ sessionId: randomHex16() }, {}],
+      [{ requestId: "wrong-req" }, {}],
+      [{}, { origin: "https://evil.example" }],
+      [{}, { ports: [{}] }],
+    ] as const) {
+      env.dispatch(
+        popup,
+        encodePopupEnvelope({ ...BASE, type: "PING", boot: realBoot, sessionId: req.sessionId, requestId: req.requestId, nonce: randomHex16(), ...override }),
+        opts
+      );
+    }
+    await flush();
+    expect(popup.sent).toHaveLength(1);
+
+    let settled = false;
+    void reqP.then(
+      () => (settled = true),
+      () => (settled = true)
+    );
+    for (const override of [{ boot: randomHex16() }, { sessionId: randomHex16() }, { requestId: "wrong-req" }]) {
+      env.send(popup, { ...BASE, type: "RES", boot: realBoot, sessionId: req.sessionId, requestId: req.requestId, ok: true, result: { hash: "0x0" }, ...override });
+    }
+    await flush();
+    expect(settled).toBe(false);
+
+    env.ready(popup); // reload with new boot
+    await expect(reqP).rejects.toSatisfy((err) => isOutcomeUnknown(err, { requestId: req.requestId, method: "dusk_sendTransaction" }));
+    expect(popup.closed).toBe(true);
+  });
+
+  it("enforces -32002 concurrency, wallet-backed cold disconnect, state reset, and watchAsset normalization", async () => {
+    const env = createEnv();
+    const provider = env.makeProvider();
+    const disconnected: unknown[] = [];
+    const profilesEvents: unknown[] = [];
+    provider.on("disconnect", (p) => disconnected.push(p));
+    provider.on("profilesChanged", (p) => profilesEvents.push(p));
+
+    const coldP = provider.request({ method: "dusk_disconnect" });
+    await finishRpc(env, env.popups[0]!, true);
+    expect(await coldP).toBe(true);
+
+    const connectP = provider.request({ method: "dusk_requestProfiles" });
+    await expect(provider.request({ method: "dusk_disconnect" })).rejects.toMatchObject({ code: ERROR_CODES.REQUEST_PENDING });
+    await finishRpc(env, env.popups[1]!, [{ profileId: "p0", account: ACCOUNT }], {
+      authorized: true,
+      chainId: "dusk:2",
+      nodeUrl: "https://testnet.nodes.dusk.network",
+      networkName: "Testnet",
+    });
+    await connectP;
+
+    const discP = provider.request({ method: "dusk_disconnect" });
+    await finishRpc(env, env.popups[2]!, true);
+    expect(await discP).toBe(true);
+    expect(provider.isAuthorized).toBe(false);
+    expect(provider.chainId).toBeNull();
+    expect(disconnected).toHaveLength(1);
+    expect(profilesEvents.at(-1)).toEqual([]);
+
+    const reconnectP = provider.request({ method: "dusk_requestProfiles" });
+    await finishRpc(env, env.popups[3]!, [{ profileId: "p0", account: ACCOUNT }], { authorized: true, chainId: "dusk:1" });
+    await reconnectP;
+    const caps = await provider.request<any>({ method: "dusk_getCapabilities" });
+    expect(caps.chainId).toBe("dusk:1");
+    expect(caps.nodeUrl).toBeUndefined();
+
+    const watchP = provider.request({
+      method: "dusk_watchAsset",
+      params: { type: "DRC721", options: { contractId: new Uint8Array(32).fill(0xcd), tokenId: 42n } },
+    });
+    const { req: rWatch } = await finishRpc(env, env.popups[4]!, true);
+    expect((rWatch.params as any).options).toMatchObject({ contractId: "0x" + "cd".repeat(32), tokenId: "42" });
+    expect(await watchP).toBe(true);
+
+    provider.destroy();
+    expect(env.listenerCount("message")).toBe(0);
+  });
+
+  it("handles COOP pre-READY closure, wallet CLOSE teardown, onPopupBlocked cancel/timeout/destroy, and outcome_unknown on destroy", async () => {
+    vi.useFakeTimers();
+
+    // Pre-READY closure diagnoses COOP: same-origin
+    const envCoop = createEnv();
+    const coopP = envCoop.makeProvider().request({ method: "dusk_requestProfiles" });
+    envCoop.popups[0]!.close();
+    const coopAssert = expect(coopP).rejects.toMatchObject({ code: ERROR_CODES.DISCONNECTED, data: { reason: "coop_or_popup_closed" } });
+    await vi.advanceTimersByTimeAsync(300);
+    await coopAssert;
+
+    // Wallet CLOSE closes popup (4001 for connect; outcome_unknown with requestId/method for send)
+    const envClose = createEnv();
+    const pClose = envClose.makeProvider();
+    const c1 = pClose.request({ method: "dusk_requestProfiles" });
+    const boot1 = envClose.ready(envClose.popups[0]!);
+    await flush();
+    envClose.send(envClose.popups[0]!, { ...BASE, type: "CLOSE", boot: boot1, sessionId: lastReq(envClose.popups[0]!).sessionId, reason: "user_cancelled" });
+    await expect(c1).rejects.toMatchObject({ code: ERROR_CODES.USER_REJECTED, data: { reason: "wallet_closed" } });
+    expect(envClose.popups[0]!.closed).toBe(true);
+
+    const s1 = pClose.request({ method: "dusk_sendTransaction", params: { kind: "transfer", privacy: "public", to: ACCOUNT, amount: "100" } });
+    const boot2 = envClose.ready(envClose.popups[1]!);
+    await flush();
+    const r2 = lastReq(envClose.popups[1]!);
+    envClose.send(envClose.popups[1]!, { ...BASE, type: "CLOSE", boot: boot2, sessionId: r2.sessionId, reason: "tx_submitted" });
+    await expect(s1).rejects.toSatisfy((err) => isOutcomeUnknown(err, { requestId: r2.requestId, method: "dusk_sendTransaction" }));
+    expect(envClose.popups[1]!.closed).toBe(true);
+
+    // onPopupBlocked: cancel -> 4001; timeout -> aborts signal & disables stale open(); destroy -> closes late orphan
+    const envBlk = createEnv({ blockPopups: true });
+    await expect(envBlk.makeProvider({ onPopupBlocked: () => null }).request({ method: "dusk_requestProfiles" })).rejects.toMatchObject({
+      code: ERROR_CODES.USER_REJECTED,
+      data: { reason: "popup_blocked_cancelled" },
+    });
+
+    let captured: { open: () => Window | null; signal: AbortSignal } | null = null;
+    const expP = envBlk
+      .makeProvider({
+        popupBlockedTimeoutMs: 500,
+        onPopupBlocked: (ctx) => {
+          captured = ctx;
+          return new Promise<Window | null>(() => {});
+        },
+      })
+      .request({ method: "dusk_requestProfiles" });
+    await flush();
+    expect(captured?.signal.aborted).toBe(false);
+    const expAssert = expect(expP).rejects.toMatchObject({ code: ERROR_CODES.DISCONNECTED, data: { reason: "popup_blocked" } });
+    await vi.advanceTimersByTimeAsync(600);
+    await expAssert;
+    expect(captured?.signal.aborted).toBe(true);
+    envBlk.setBlockPopups(false);
+    expect(captured?.open()).toBeNull();
+    expect(envBlk.popups).toHaveLength(0);
+
+    envBlk.setBlockPopups(true);
+    let resolveLate!: (w: Window | null) => void;
+    const pOrph = envBlk.makeProvider({ onPopupBlocked: () => new Promise<Window | null>((r) => (resolveLate = r)) });
+    const orphP = pOrph.request({ method: "dusk_requestProfiles" });
+    await flush();
+    pOrph.destroy();
+    await expect(orphP).rejects.toMatchObject({ code: ERROR_CODES.DISCONNECTED, data: { reason: "provider_destroyed" } });
+    envBlk.setBlockPopups(false);
+    resolveLate(envBlk.hostWin.open(CONNECT_URL));
+    await flush();
+    expect(envBlk.popups[0]!.closed).toBe(true);
+
+    // destroy() after sendTransaction dispatch -> outcome_unknown
+    const envDest = createEnv();
+    const pDest = envDest.makeProvider();
+    const sendP = pDest.request({ method: "dusk_sendTransaction", params: { kind: "transfer", privacy: "public", to: ACCOUNT, amount: "100" } });
+    envDest.ready(envDest.popups[0]!);
+    await flush();
+    pDest.destroy();
+    await expect(sendP).rejects.toSatisfy((err) => isOutcomeUnknown(err));
+  });
+});
+
+describe("DuskWallet fallbackProvider lifecycle & outcome_unknown preservation", () => {
+  function makeBus() {
+    const listeners = new Map<string, Set<(e: any) => void>>();
+    const announced: any[] = [];
+    vi.stubGlobal("window", {
+      addEventListener: (t: string, fn: (e: any) => void) => {
+        let s = listeners.get(t);
+        if (!s) listeners.set(t, (s = new Set()));
+        s.add(fn);
+      },
+      removeEventListener: (t: string, fn: (e: any) => void) => listeners.get(t)?.delete(fn),
+      dispatchEvent: (ev: any) => {
+        if (ev?.type === "dusk:requestProvider") {
+          for (const detail of announced) for (const fn of [...(listeners.get("dusk:announceProvider") ?? [])]) fn({ detail });
+        }
+        return true;
+      },
+      setTimeout,
+      clearTimeout,
+    });
+    return {
+      announce(detail: any) {
+        announced.push(detail);
+        for (const fn of [...(listeners.get("dusk:announceProvider") ?? [])]) fn({ detail });
+      },
+    };
+  }
+
+  function makeExt(uuid = "ext-1") {
+    return {
+      info: createMockProviderInfo({ uuid, name: "Dusk Wallet", rdns: "network.dusk.wallet" }),
+      provider: createMockProvider({
+        chainId: "dusk:1",
+        authorized: false,
+        responses: {
+          dusk_signAuth: () => {
+            throw Object.assign(new Error("nope"), { code: ERROR_CODES.USER_REJECTED, data: { step: "confirm" } });
+          },
+          dusk_signMessage: () => {
+            throw Object.assign(new Error("locked"), { code: ERROR_CODES.UNAUTHORIZED, data: { locked: true } });
+          },
+          dusk_getPublicBalance: () => {
+            throw Object.assign(new Error("no"), { code: ERROR_CODES.UNSUPPORTED, data: { method: "dusk_getPublicBalance" } });
+          },
+        },
+      }),
+    };
+  }
+
+  async function makeFallbackWallet() {
+    const env = createEnv();
+    const bus = makeBus();
+    const fallback = createWebPopupProviderDetail({ connectUrl: CONNECT_URL, windowRef: env.hostWin });
+    const wallet = createDuskWallet({ waitForProvider: false, fallbackProvider: fallback });
+    disposers.push(() => {
+      wallet.destroy();
+      (fallback.provider as any).destroy();
+    });
+    await wallet.ready();
+    return { env, bus, fallback, wallet };
+  }
+
+  it("respects saved preference, never persists fallback RDNS, auto-upgrades when idle, and preserves error.data", async () => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => storage.set(k, v),
+      removeItem: (k: string) => storage.delete(k),
+    });
+
+    storage.set(DUSK_SELECTED_PROVIDER_STORAGE_KEY, JSON.stringify({ version: 1, rdns: "network.dusk.wallet" }));
+    const { wallet: w1, fallback: fb1 } = await makeFallbackWallet();
+    expect(w1.provider).toBeNull();
+    expect(w1.providers.map((p) => p.rdns)).toEqual(["network.dusk.web-wallet"]);
+    await w1.selectProvider(fb1.info.uuid);
+    expect(w1.providerInfo?.rdns).toBe("network.dusk.web-wallet");
+    expect(JSON.parse(storage.get(DUSK_SELECTED_PROVIDER_STORAGE_KEY)!).rdns).toBe("network.dusk.wallet");
+
+    storage.clear();
+    const { wallet: w2, bus } = await makeFallbackWallet();
+    expect(w2.providerInfo?.rdns).toBe("network.dusk.web-wallet");
+    bus.announce(makeExt("ext-late"));
+    await flush();
+    expect(w2.providerInfo?.rdns).toBe("network.dusk.wallet");
+    expect(w2.providers).toHaveLength(1);
+
+    await expect(w2.signAuth({ nonce: "abc" })).rejects.toSatisfy(
+      (e) => e instanceof DuskWalletUserRejectedError && (e.data as any)?.step === "confirm"
+    );
+    await expect(w2.signMessage("hi")).rejects.toSatisfy(
+      (e) => e instanceof DuskWalletUnauthorizedError && (e.data as any)?.locked === true
+    );
+    await expect(w2.getPublicBalance()).rejects.toSatisfy(
+      (e) => e instanceof DuskWalletUnsupportedMethodError && (e.data as any)?.method === "dusk_getPublicBalance"
+    );
+  });
+
+  it("defers late-extension promotion across in-flight connect/send, promotes on reject, stays on approve, and preserves outcome_unknown", async () => {
+    vi.useFakeTimers();
+
+    // 1. Mid-send extension arrival does not hijack; explicit switch + close still surfaces outcome_unknown
+    const { env: env1, bus: bus1, wallet: w1 } = await makeFallbackWallet();
+    await expect(
+      w1.sendContractCall({ privacy: "public", contractId: new Uint8Array(32).fill(1), fnName: "deposit", fnArgs: [256, -1] })
+    ).rejects.toThrow(RangeError);
+    await expect(
+      w1.sendContractCall({ privacy: "public", contractId: [256, ...new Array(31).fill(0)], fnName: "deposit", fnArgs: "0x" })
+    ).rejects.toThrow(RangeError);
+    expect(env1.popups).toHaveLength(0);
+
+    const txP = w1.sendTransfer({ privacy: "public", to: ACCOUNT, amount: "1000000000" });
+    const lateExt = makeExt("ext-mid-send");
+    bus1.announce(lateExt);
+    await flush();
+    expect(w1.providerInfo?.rdns).toBe("network.dusk.web-wallet");
+    env1.ready(env1.popups[0]!);
+    await vi.advanceTimersByTimeAsync(10);
+    await w1.selectProvider(lateExt.info.uuid);
+    env1.popups[0]!.close();
+    const txAssert = expect(txP).rejects.toSatisfy((err) => isOutcomeUnknown(err));
+    await vi.advanceTimersByTimeAsync(300);
+    await txAssert;
+
+    // 2. Rejected fallback connect resumes deferred promotion to late extension
+    const { env: env2, bus: bus2, wallet: w2 } = await makeFallbackWallet();
+    const rejP = w2.connect();
+    const boot2 = env2.ready(env2.popups[0]!);
+    await flush();
+    const ext2 = makeExt("ext-deferred");
+    bus2.announce(ext2);
+    await flush();
+    expect(w2.providerInfo?.rdns).toBe("network.dusk.web-wallet");
+    env2.replyErr(env2.popups[0]!, boot2, lastReq(env2.popups[0]!), ERROR_CODES.USER_REJECTED, "User rejected");
+    await expect(rejP).rejects.toMatchObject({ code: ERROR_CODES.USER_REJECTED });
+    expect(w2.providerInfo?.uuid).toBe(ext2.info.uuid);
+
+    // 3. Approved fallback connect keeps the authorized web-wallet session
+    const { env: env3, bus: bus3, wallet: w3 } = await makeFallbackWallet();
+    const okP = w3.connect();
+    const boot3 = env3.ready(env3.popups[0]!);
+    await flush();
+    bus3.announce(makeExt("ext-no-steal"));
+    await flush();
+    env3.replyOk(env3.popups[0]!, boot3, lastReq(env3.popups[0]!), [{ profileId: "p0", account: ACCOUNT }], { authorized: true, chainId: "dusk:2" });
+    await expect(okP).resolves.toHaveLength(1);
+    expect(w3.providerInfo?.rdns).toBe("network.dusk.web-wallet");
+    expect(w3.state.authorized).toBe(true);
+  });
+});

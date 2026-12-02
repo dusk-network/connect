@@ -43,6 +43,10 @@
     "./bls": {
       "types": "./dist/bls/index.d.ts",
       "import": "./dist/bls/index.js"
+    },
+    "./popup": {
+      "types": "./dist/popup/index.d.ts",
+      "import": "./dist/popup/index.js"
     }
   },
   "files": [

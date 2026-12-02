@@ -664,6 +664,46 @@ Example (served from your own site):
 </script>
 ```
 
+## Web Wallet popup transport (`@dusk/connect/popup`)
+
+For users without a Dusk browser extension (onboarding, mobile Safari, or
+extension-restricted browsers), `@dusk/connect` provides a cross-origin popup
+`window.postMessage` transport (`dusk.connect.popup` v1):
+
+```ts
+import { createDuskWallet, createWebPopupProviderDetail, isWebPopupProvider } from "@dusk/connect";
+
+const wallet = createDuskWallet({
+  fallbackProvider: createWebPopupProviderDetail({
+    connectUrl: "https://wallet.dusk.network/connect.html",
+    onPopupBlocked: ({ open, signal }) => showContinueButtonAndReturnWindow(open, signal),
+  }),
+});
+
+await wallet.ready(); // 0 popups; uses an installed extension first if present
+
+// Inside a click/tap handler before async pre-flight work or multi-step flows:
+if (isWebPopupProvider(wallet.provider)) {
+  wallet.provider.prepareFromGesture({ keepOpenForFlow: true });
+}
+await wallet.connect();
+await wallet.sendTransfer({ privacy: "public", to: "...", amount: "1000000000" });
+```
+
+### Host dApp requirements
+
+- **COOP:** Serve `Cross-Origin-Opener-Policy: same-origin-allow-popups` (or
+  omit COOP). `COOP: same-origin` severs `window.opener` and rejects with `4900`
+  (`data.reason === "coop_or_popup_closed"` or `"coop_or_handshake_timeout"`).
+- **Framing:** Serve `X-Frame-Options: DENY` and `frame-ancestors 'none'` — the
+  web wallet rejects framed openers.
+- **Retry safety:** Post-dispatch popup loss on `dusk_sendTransaction` rejects
+  with `DuskWalletOutcomeUnknownError` (`code: 4900`,
+  `data: { reason: "outcome_unknown", requestId, method }`), never `4100`. Check
+  wallet activity before retrying.
+- **Wire codec:** Import `encodePopupEnvelope`, `parsePopupEnvelope`, origin
+  policy, and constants from `@dusk/connect/popup`.
+
 ## Build
 
 ```bash
