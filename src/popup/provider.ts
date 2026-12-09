@@ -105,6 +105,7 @@ type InFlightRequest = {
   requestId: string;
   method: string;
   dispatched: boolean;
+  signingStarted: boolean;
   session: ActiveSession | null;
   deferred: Deferred<unknown>;
   timer: ReturnType<typeof setTimeout> | null;
@@ -396,7 +397,7 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
     req.timer = setTimeout(() => {
       if (inFlight !== req) return;
       const err =
-        req.dispatched && UNCERTAIN_ON_CLOSE_METHODS.has(req.method)
+        req.signingStarted && UNCERTAIN_ON_CLOSE_METHODS.has(req.method)
           ? makeOutcomeUnknownError("Timed out waiting for Dusk Web Wallet", req)
           : rpcError(ERROR_CODES.DISCONNECTED, `Dusk Web Wallet ${req.method} timed out`, { reason: "request_timeout" });
       if (TERMINAL_METHODS.has(req.method)) pendingFlow = {};
@@ -411,7 +412,7 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
   ): void {
     const activeReq = inFlight?.session === target ? inFlight : null;
     const err =
-      activeReq?.dispatched && UNCERTAIN_ON_CLOSE_METHODS.has(activeReq.method)
+      activeReq?.signingStarted && UNCERTAIN_ON_CLOSE_METHODS.has(activeReq.method)
         ? makeOutcomeUnknownError("Lost connection to Dusk Web Wallet", activeReq)
         : !target.ready && reason === "popup_closed"
           ? rpcError(
@@ -505,7 +506,10 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
           requestId: msg.requestId,
           nonce: msg.nonce,
         });
-        if (UNCERTAIN_ON_CLOSE_METHODS.has(inFlight.method)) armRequestTimer(inFlight, session);
+        if (UNCERTAIN_ON_CLOSE_METHODS.has(inFlight.method)) {
+          inFlight.signingStarted = true;
+          armRequestTimer(inFlight, session);
+        }
       } catch {
         // closePoller settles if popup died mid-pong
       }
@@ -518,11 +522,22 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
       if (req.timer !== null) clearTimeout(req.timer);
 
       const isTerminal = TERMINAL_METHODS.has(req.method);
+      const isWalletOutcomeUnknown =
+        !msg.ok &&
+        msg.error.code === ERROR_CODES.DISCONNECTED &&
+        isPlainObject(msg.error.data) &&
+        msg.error.data.reason === "outcome_unknown";
       const keepAlive = msg.ok && !isTerminal && pendingFlow.keepOpenForFlow === true;
       if (isTerminal || !msg.ok) pendingFlow = {};
 
       // Retire session BEFORE clearing inFlight and running listeners so a listener can start another RPC cleanly.
-      if (!keepAlive) teardownSession(currentSession, { closePopup: true, notifyReason: "completed" });
+      // On wallet-reported outcome_unknown, leave the popup open so the wallet's own guidance screen stays visible.
+      if (!keepAlive) {
+        teardownSession(
+          currentSession,
+          isWalletOutcomeUnknown ? { closePopup: false } : { closePopup: true, notifyReason: "completed" }
+        );
+      }
       inFlight = null;
 
       const plainState = msg.state ? (toPlainJson(msg.state) as PopupWalletStateHint) : undefined;
@@ -538,8 +553,11 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
         req.deferred.resolve(plainResult);
       } else {
         if (plainState) applyWalletState(plainState);
+        const plainData = msg.error.data !== undefined ? toPlainJson(msg.error.data) : undefined;
         req.deferred.reject(
-          rpcError(msg.error.code, msg.error.message, msg.error.data !== undefined ? toPlainJson(msg.error.data) : undefined)
+          isWalletOutcomeUnknown
+            ? new DuskWalletOutcomeUnknownError(msg.error.message, { data: plainData })
+            : rpcError(msg.error.code, msg.error.message, plainData)
         );
       }
     }
@@ -708,7 +726,15 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
 
     const requestId = `req-${++requestCounter}-${randomHex16().slice(0, 8)}`;
     const reqDeferred = deferred<unknown>();
-    const pending: InFlightRequest = { requestId, method, dispatched: false, session: null, deferred: reqDeferred, timer: null };
+    const pending: InFlightRequest = {
+      requestId,
+      method,
+      dispatched: false,
+      signingStarted: false,
+      session: null,
+      deferred: reqDeferred,
+      timer: null,
+    };
     inFlight = pending;
 
     try {
@@ -788,7 +814,7 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
     pendingFlow = {};
     win.removeEventListener("message", onMessage);
     const err =
-      inFlight?.dispatched && UNCERTAIN_ON_CLOSE_METHODS.has(inFlight.method)
+      inFlight?.signingStarted && UNCERTAIN_ON_CLOSE_METHODS.has(inFlight.method)
         ? makeOutcomeUnknownError("Dusk Web Wallet provider was destroyed", inFlight)
         : rpcError(ERROR_CODES.DISCONNECTED, "Dusk Web Wallet provider has been destroyed", { reason: "provider_destroyed" });
     teardownSession(session, { closePopup: true, notifyReason: "dapp_closed", abortError: err });

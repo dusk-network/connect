@@ -99,11 +99,23 @@ function createEnv(opts: { blockPopups?: boolean } = {}) {
       send(popup, { ...BASE, type: "READY", boot });
       return boot;
     },
+    ping(popup: FakePopup, boot: string, req: PopupReqMessage, nonce = randomHex16()) {
+      send(popup, { ...BASE, type: "PING", boot, sessionId: req.sessionId, requestId: req.requestId, nonce });
+      return nonce;
+    },
     replyOk(popup: FakePopup, boot: string, req: PopupReqMessage, result: unknown, state?: PopupWalletStateHint) {
       send(popup, { ...BASE, type: "RES", boot, sessionId: req.sessionId, requestId: req.requestId, ok: true, result, ...(state ? { state } : {}) });
     },
-    replyErr(popup: FakePopup, boot: string, req: PopupReqMessage, code: number, message: string) {
-      send(popup, { ...BASE, type: "RES", boot, sessionId: req.sessionId, requestId: req.requestId, ok: false, error: { code, message } });
+    replyErr(popup: FakePopup, boot: string, req: PopupReqMessage, code: number, message: string, data?: unknown) {
+      send(popup, {
+        ...BASE,
+        type: "RES",
+        boot,
+        sessionId: req.sessionId,
+        requestId: req.requestId,
+        ok: false,
+        error: { code, message, ...(data !== undefined ? { data } : {}) },
+      });
     },
     makeProvider(extra: Partial<WebPopupProviderOptions> = {}) {
       const p = createWebPopupProvider({ connectUrl: CONNECT_URL, windowRef: hostWin as Window, ...extra });
@@ -316,9 +328,87 @@ describe("createWebPopupProvider", () => {
     await flush();
     expect(settled).toBe(false);
 
-    env.ready(popup); // reload with new boot
+    env.ping(popup, realBoot, req); // wallet begins signing after PING/PONG
+    await flush();
+    env.ready(popup); // reload with new boot after signing started
     await expect(reqP).rejects.toSatisfy((err) => isOutcomeUnknown(err, { requestId: req.requestId, method: "dusk_sendTransaction" }));
     expect(popup.closed).toBe(true);
+  });
+
+  it("treats pre-PING send close/timeout/destroy as clean cancel or timeout, escalates post-PING, and preserves popup on wallet outcome_unknown RES", async () => {
+    vi.useFakeTimers();
+
+    // 1. User closes popup via X on password/approval screen (before PING) -> 4001 USER_REJECTED, NOT outcome_unknown
+    const envPreClose = createEnv();
+    const pPreClose = envPreClose.makeProvider();
+    const sPreClose = pPreClose.request({ method: "dusk_sendTransaction", params: { kind: "transfer", privacy: "public", to: ACCOUNT, amount: "100" } });
+    envPreClose.ready(envPreClose.popups[0]!);
+    await flush();
+    envPreClose.popups[0]!.close();
+    const preCloseAssert = expect(sPreClose).rejects.toSatisfy(
+      (err) => !(err instanceof DuskWalletOutcomeUnknownError) && err?.code === ERROR_CODES.USER_REJECTED && err?.data?.reason === "popup_closed"
+    );
+    await vi.advanceTimersByTimeAsync(300);
+    await preCloseAssert;
+
+    // 2. Unanswered approval timeout before PING -> 4900 request_timeout, NOT outcome_unknown
+    const envPreTo = createEnv();
+    const pPreTo = envPreTo.makeProvider({ requestTimeoutMs: 500 });
+    const sPreTo = pPreTo.request({ method: "dusk_sendTransaction", params: { kind: "transfer", privacy: "public", to: ACCOUNT, amount: "100" } });
+    envPreTo.ready(envPreTo.popups[0]!);
+    await flush();
+    const preToAssert = expect(sPreTo).rejects.toSatisfy(
+      (err) => !(err instanceof DuskWalletOutcomeUnknownError) && err?.code === ERROR_CODES.DISCONNECTED && err?.data?.reason === "request_timeout"
+    );
+    await vi.advanceTimersByTimeAsync(600);
+    await preToAssert;
+
+    // 3. Timeout AFTER PING -> DuskWalletOutcomeUnknownError
+    const envPostTo = createEnv();
+    const pPostTo = envPostTo.makeProvider({ requestTimeoutMs: 500 });
+    const sPostTo = pPostTo.request({ method: "dusk_sendTransaction", params: { kind: "transfer", privacy: "public", to: ACCOUNT, amount: "100" } });
+    const postToBoot = envPostTo.ready(envPostTo.popups[0]!);
+    await flush();
+    const postToReq = lastReq(envPostTo.popups[0]!);
+    envPostTo.ping(envPostTo.popups[0]!, postToBoot, postToReq);
+    await flush();
+    const postToAssert = expect(sPostTo).rejects.toSatisfy((err) => isOutcomeUnknown(err, { requestId: postToReq.requestId, method: "dusk_sendTransaction" }));
+    await vi.advanceTimersByTimeAsync(600);
+    await postToAssert;
+
+    // 4. destroy() before PING -> provider_destroyed, NOT outcome_unknown
+    const envPreDest = createEnv();
+    const pPreDest = envPreDest.makeProvider();
+    const sPreDest = pPreDest.request({ method: "dusk_sendTransaction", params: { kind: "transfer", privacy: "public", to: ACCOUNT, amount: "100" } });
+    envPreDest.ready(envPreDest.popups[0]!);
+    await flush();
+    pPreDest.destroy();
+    await expect(sPreDest).rejects.toSatisfy(
+      (err) => !(err instanceof DuskWalletOutcomeUnknownError) && err?.code === ERROR_CODES.DISCONNECTED && err?.data?.reason === "provider_destroyed"
+    );
+
+    // 5. Wallet RES with outcome_unknown preserves DuskWalletOutcomeUnknownError + hash and leaves popup open without sending CLOSE
+    const envRes = createEnv();
+    const pRes = envRes.makeProvider();
+    const sRes = pRes.request({ method: "dusk_sendTransaction", params: { kind: "transfer", privacy: "public", to: ACCOUNT, amount: "100" } });
+    const resPopup = envRes.popups[0]!;
+    const resBoot = envRes.ready(resPopup);
+    await flush();
+    const resReq = lastReq(resPopup);
+    envRes.ping(resPopup, resBoot, resReq);
+    await flush();
+    const sentBeforeRes = resPopup.sent.length;
+    envRes.replyErr(resPopup, resBoot, resReq, ERROR_CODES.DISCONNECTED, "Broadcast unclear", {
+      reason: "outcome_unknown",
+      requestId: resReq.requestId,
+      hash: "ab".repeat(32),
+    });
+    await expect(sRes).rejects.toSatisfy(
+      (err) => isOutcomeUnknown(err, { requestId: resReq.requestId }) && (err.data as any)?.hash === "ab".repeat(32)
+    );
+    expect(resPopup.closed).toBe(false);
+    expect(resPopup.sent.length).toBe(sentBeforeRes);
+    expect(pRes.isBusy).toBe(false);
   });
 
   it("enforces -32002 concurrency, wallet-backed cold disconnect, state reset, and watchAsset normalization", async () => {
@@ -395,6 +485,8 @@ describe("createWebPopupProvider", () => {
     const boot2 = envClose.ready(envClose.popups[1]!);
     await flush();
     const r2 = lastReq(envClose.popups[1]!);
+    envClose.ping(envClose.popups[1]!, boot2, r2);
+    await flush();
     envClose.send(envClose.popups[1]!, { ...BASE, type: "CLOSE", boot: boot2, sessionId: r2.sessionId, reason: "tx_submitted" });
     await expect(s1).rejects.toSatisfy((err) => isOutcomeUnknown(err, { requestId: r2.requestId, method: "dusk_sendTransaction" }));
     expect(envClose.popups[1]!.closed).toBe(true);
@@ -438,11 +530,13 @@ describe("createWebPopupProvider", () => {
     await flush();
     expect(envBlk.popups[0]!.closed).toBe(true);
 
-    // destroy() after sendTransaction dispatch -> outcome_unknown
+    // destroy() after sendTransaction PING/PONG -> outcome_unknown
     const envDest = createEnv();
     const pDest = envDest.makeProvider();
     const sendP = pDest.request({ method: "dusk_sendTransaction", params: { kind: "transfer", privacy: "public", to: ACCOUNT, amount: "100" } });
-    envDest.ready(envDest.popups[0]!);
+    const destBoot = envDest.ready(envDest.popups[0]!);
+    await flush();
+    envDest.ping(envDest.popups[0]!, destBoot, lastReq(envDest.popups[0]!));
     await flush();
     pDest.destroy();
     await expect(sendP).rejects.toSatisfy((err) => isOutcomeUnknown(err));
@@ -564,7 +658,9 @@ describe("DuskWallet fallbackProvider lifecycle & outcome_unknown preservation",
     bus1.announce(lateExt);
     await flush();
     expect(w1.providerInfo?.rdns).toBe("network.dusk.web-wallet");
-    env1.ready(env1.popups[0]!);
+    const boot1 = env1.ready(env1.popups[0]!);
+    await vi.advanceTimersByTimeAsync(10);
+    env1.ping(env1.popups[0]!, boot1, lastReq(env1.popups[0]!));
     await vi.advanceTimersByTimeAsync(10);
     await w1.selectProvider(lateExt.info.uuid);
     env1.popups[0]!.close();

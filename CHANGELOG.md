@@ -7,6 +7,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-09
+
+### Fixed
+
+- Gated `DuskWalletOutcomeUnknownError` on web-wallet popup close, timeout, and `destroy()` behind the wallet's pre-sign liveness `PING`/`PONG` (`signingStarted`), so closing or timing out a popup before approval returns a safe-to-retry `4001` or `4900` error instead of `outcome_unknown`.
+- Preserved `DuskWalletOutcomeUnknownError` and its structured `data` (including `hash`) when the web-wallet popup returns a `4900` `outcome_unknown` `RES` error, leaving the popup open so the wallet's own guidance screen stays visible without leaving the provider busy.
+
 ## [0.4.0] - 2026-12-09
 
 ### Added
@@ -154,7 +161,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 [#18]: https://github.com/dusk-network/connect/issues/18
 [wallet#92]: https://github.com/dusk-network/wallet/issues/92
 
-[Unreleased]: https://github.com/dusk-network/connect/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/dusk-network/connect/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/dusk-network/connect/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/dusk-network/connect/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/dusk-network/connect/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/dusk-network/connect/compare/v0.1.0...v0.2.0
