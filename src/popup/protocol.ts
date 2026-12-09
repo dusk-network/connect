@@ -16,7 +16,11 @@ export const POPUP_MAX_OBJECT_KEYS = 256;
 export const POPUP_MAX_ARRAY_LENGTH = 1024;
 
 /** Shared dApp payload limits matching `dusk-network/wallet`'s canonical `DAPP_LIMITS`. */
-export const POPUP_LIMITS = Object.freeze({
+export const POPUP_LIMITS: Readonly<{
+  maxFnArgsBytes: number;
+  maxFnNameChars: number;
+  maxMemoBytes: number;
+}> = Object.freeze({
   maxFnArgsBytes: 64 * 1024,
   maxFnNameChars: 64,
   maxMemoBytes: 512,
