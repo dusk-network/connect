@@ -7,17 +7,20 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-09
+
 ### Added
 
 - Added cross-origin web-wallet popup `window.postMessage` transport (`dusk.connect.popup` v1): `createWebPopupProvider`, `createWebPopupProviderDetail`, `isWebPopupProvider`, and the `@dusk/connect/popup` wire-protocol codec subpath [#68].
 - Added `DuskWalletOutcomeUnknownError` (subclass of `DuskWalletDisconnectedError`, `code: 4900`, `data: { reason: "outcome_unknown", requestId, method }`) so dApps can distinguish uncertain post-dispatch sends from safe-to-retry disconnects and correlate uncertain requests [#68].
-- Added `DuskWalletOptions.fallbackProvider` so dApps can opt into web-wallet popup fallback only when no browser extension is installed and no unmatched preference is set, upgrading automatically when an extension arrives while idle (or once an unauthorized fallback flow finishes) and never persisting fallback RDNS into `rememberLastUsedProvider` [#68].
+- Added `DuskWalletOptions.fallbackProvider` so dApps can opt into web-wallet popup fallback only when no browser extension is installed and no unmatched preference is set, upgrading automatically when an extension arrives while the fallback is automatically selected, idle, and unauthorized (or once an unauthorized fallback flow finishes) and never persisting fallback RDNS into `rememberLastUsedProvider` [#68].
 - Added `PopupBlockedContext.signal` (`AbortSignal`) and distinct user-cancel handling (`4001`, `popup_blocked_cancelled`) for `onPopupBlocked` recovery flows [#68].
 - Added `ERROR_CODES.REQUEST_PENDING` (`-32002`) [#68].
 
 ### Changed
 
-- Made the connect modal's Copy button say Copied for 1.5 s, in place of the hint below it.
+- Made numeric byte-array conversion (`bytesToHex`, `toBytes`, contract call `contractId`/`fnArgs`, and `watchAsset`) require integers from 0 through 255 and throw `RangeError` instead of silently truncating out-of-range or fractional values [#68].
+- Made the connect modal's Copy button say Copied for 1.5 s, in place of the hint below it [#67].
 
 ### Fixed
 
@@ -130,6 +133,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Fixed provider event normalization for profile and chain changes.
 - Fixed package contents so published artifacts include the built entrypoints and documentation needed by consumers.
 
+[#68]: https://github.com/dusk-network/connect/issues/68
+[#67]: https://github.com/dusk-network/connect/pull/67
 [#56]: https://github.com/dusk-network/connect/issues/56
 [#49]: https://github.com/dusk-network/connect/issues/49
 [#53]: https://github.com/dusk-network/connect/issues/53
@@ -149,7 +154,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 [#18]: https://github.com/dusk-network/connect/issues/18
 [wallet#92]: https://github.com/dusk-network/wallet/issues/92
 
-[Unreleased]: https://github.com/dusk-network/connect/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/dusk-network/connect/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/dusk-network/connect/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/dusk-network/connect/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/dusk-network/connect/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/dusk-network/connect/releases/tag/v0.1.0
