@@ -120,6 +120,7 @@ const initialState = (installed: boolean): DuskWalletState => ({
   providerId: null,
   providerInfo: null,
   availableProviders: EMPTY_PROVIDERS,
+  preferredProviderMissing: false,
   authorized: false,
   accounts: [],
   profiles: [],
@@ -349,6 +350,7 @@ export class DuskWallet {
 
   private _onDisconnect = (_payload: DuskProviderEventMap["disconnect"]) => {
     this._suppressAutoReconnect = true;
+    this._clearReconnectWatchers();
     this._sessionEpoch++;
     if (this._preparedGestureProvider === this._provider) {
       this._preparedGestureProvider = null;
@@ -527,6 +529,10 @@ export class DuskWallet {
       }
     })().finally(() => {
       this._readySettled = true;
+      this._state = {
+        ...this._state,
+        preferredProviderMissing: this._isPreferredProviderMissing(this._state.availableProviders.length),
+      };
       this._notify();
     });
     // Initialization starts eagerly; keep its rejection observable through ready()
@@ -834,8 +840,8 @@ export class DuskWallet {
     return probe;
   }
 
-  private _watchDelayedExtensionAuth(candidate: DuskProviderDetail): void {
-    if (!this._autoRefresh || this._destroyed || !this._canReconnectExtension(candidate)) return;
+  private _watchDelayedExtensionAuth(candidate: DuskProviderDetail, forceWatch = false): void {
+    if ((!this._autoRefresh && !forceWatch) || this._destroyed || !this._canReconnectExtension(candidate)) return;
     this._clearReconnectWatchers();
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -867,7 +873,7 @@ export class DuskWallet {
       ) {
         return;
       }
-      if (this._autoRefresh) {
+      if (this._autoRefresh || forceWatch) {
         void this._refresh().catch(() => {});
       }
     };
@@ -903,6 +909,67 @@ export class DuskWallet {
     this._reconnectWatchCleanups.add(cleanup);
   }
 
+  private _isDiscoveredExtensionProvider(p: DuskProvider): boolean {
+    for (const [id, detail] of this._providers) {
+      if (detail.provider === p) {
+        return !this._configuredIds.has(id) && this._fallbackProvider?.provider !== p;
+      }
+    }
+    return false;
+  }
+
+  private _watchSelectedExtensionAuth(p: DuskProvider, epoch: number, sessionEpoch: number): void {
+    if (
+      this._destroyed ||
+      this._suppressAutoReconnect ||
+      this._provider !== p ||
+      this._selectionEpoch !== epoch ||
+      this._sessionEpoch !== sessionEpoch ||
+      p.isAuthorized === true ||
+      !this._isDiscoveredExtensionProvider(p)
+    ) {
+      return;
+    }
+    this._clearReconnectWatchers();
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cleanup = () => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      this._reconnectWatchCleanups.delete(cleanup);
+    };
+    const isStillValid = () =>
+      !this._destroyed &&
+      !this._suppressAutoReconnect &&
+      this._provider === p &&
+      this._selectionEpoch === epoch &&
+      this._sessionEpoch === sessionEpoch;
+    const delays = [50, 100, 200, 400, 800];
+    let step = 0;
+    const poll = () => {
+      if (settled) return;
+      if (!isStillValid()) {
+        cleanup();
+        return;
+      }
+      if (p.isAuthorized === true) {
+        cleanup();
+        this._hydrateFromProvider(p, { notify: false });
+        this._notify();
+        void this._refresh().catch(() => {});
+        return;
+      }
+      if (step >= delays.length) {
+        cleanup();
+        return;
+      }
+      timer = setTimeout(poll, delays[step++]!);
+    };
+    timer = setTimeout(poll, delays[step++]!);
+    this._reconnectWatchCleanups.add(cleanup);
+  }
+
   /**
    * When a single discovered browser extension coexists with dApp-configured providers
    * (e.g., Dusk Web Wallet or a mobile wallet) and no saved preference exists, silently
@@ -913,6 +980,7 @@ export class DuskWallet {
     notify?: boolean;
     refresh?: boolean;
     surfaceTimeout?: boolean;
+    watch?: boolean;
   } = {}): Promise<{
     provider: DuskProvider;
     profiles: DuskProfile[];
@@ -943,8 +1011,9 @@ export class DuskWallet {
           throw result.error;
         }
         // Real extensions push DUSK_PROVIDER_STATE on a separate message from dusk_profiles
-        // (and inpage.js suppresses the following "connect" event); watch both when autoRefresh is enabled.
-        this._watchDelayedExtensionAuth(candidate);
+        // (and inpage.js suppresses the following "connect" event); watch both when autoRefresh
+        // is enabled or after an explicit refresh().
+        this._watchDelayedExtensionAuth(candidate, Boolean(opts.watch));
         return null;
       }
 
@@ -1412,6 +1481,7 @@ export class DuskWallet {
         notify: true,
         refresh: false,
         surfaceTimeout: true,
+        watch: true,
       });
       if (this._destroyed) throw new DuskWalletProviderChangedError("Dusk wallet has been destroyed");
       if (reconnected) preloadedProfiles = reconnected;
@@ -1517,12 +1587,12 @@ export class DuskWallet {
         }
       : this._state.node;
     const nextProfiles = this._profilesFrom(profiles);
-    // Real extensions adopted via startup probing can answer dusk_profiles before their initial
-    // DUSK_PROVIDER_STATE push flips isAuthorized from boolean false to true; non-boolean values
-    // are never coerced, and regular refreshes / post-disconnect reads still trust isAuthorized.
+    // Real extensions can answer dusk_profiles before their initial DUSK_PROVIDER_STATE push
+    // flips isAuthorized from boolean false to true; non-boolean values are never coerced,
+    // and explicit/provider disconnects are never undone by stale profiles.
     const authorized =
       p.isAuthorized === true ||
-      (preloadedProfiles !== undefined && p.isAuthorized === false && nextProfiles.length > 0 && !this._suppressAutoReconnect);
+      (!this._suppressAutoReconnect && p.isAuthorized === false && nextProfiles.length > 0);
     this._patch(
       {
         chainId: nextChainId,
@@ -1534,6 +1604,9 @@ export class DuskWallet {
     );
     this._setProfiles(nextProfiles, { notify: false });
     this._notify();
+    if (!authorized && !this._suppressAutoReconnect) {
+      this._watchSelectedExtensionAuth(p, epoch, sessionEpoch);
+    }
 
     return { state: this._state, profilesEpoch: this._profilesEpoch };
   }
@@ -1547,7 +1620,6 @@ export class DuskWallet {
   async requestProfiles(options?: ConnectOptions): Promise<DuskProfile[]> {
     const { provider, epoch } = this._captureSelection();
     return await this._withInteractive(provider, async () => {
-      this._suppressAutoReconnect = false;
       this._connectionIntent++;
       const sessionEpoch = this._sessionEpoch;
       const params = options && Object.keys(options).length > 0 ? options : undefined;
@@ -1558,6 +1630,8 @@ export class DuskWallet {
         params
       );
       this._assertCurrentSelection(provider, epoch, sessionEpoch);
+      this._suppressAutoReconnect = false;
+      this._clearReconnectWatchers();
       const profiles = this._profilesFrom(profilesRaw);
 
       this._patch({ authorized: true, chainId: this._provider?.chainId ?? this._state.chainId }, { notify: false });
@@ -1575,6 +1649,7 @@ export class DuskWallet {
     return await this._withInteractive(
       provider,
       async () => {
+        this._clearReconnectWatchers();
         // Discard older reads as soon as revocation is requested, even if the RPC
         // later fails. Do not let its delayed completion clear a newer connection.
         const sessionEpoch = ++this._sessionEpoch;
@@ -1867,6 +1942,15 @@ export class DuskWallet {
     this._boundEvents = [];
   }
 
+  private _isPreferredProviderMissing(availableCount = this._state.availableProviders.length): boolean {
+    return Boolean(
+      this._readySettled &&
+      !this._provider &&
+      availableCount > 0 &&
+      (this._preferredProviderId || this._preferredProviderRdns)
+    );
+  }
+
   private _patch(partial: Partial<DuskWalletState>, opts: { notify?: boolean } = {}) {
     // Validate at the shared state boundary: RPCs, properties and events are all untrusted.
     if (partial.chainId !== null && typeof partial.chainId !== "string") delete partial.chainId;
@@ -1890,7 +1974,13 @@ export class DuskWallet {
     if (chainId !== this._state.chainId || nodeUrl !== normalizeBaseUrl(this._state.node?.nodeUrl ?? "")) {
       this._networkEpoch++;
     }
-    this._state = { ...this._state, ...partial, lastUpdated: Date.now() };
+    const nextAvailable = partial.availableProviders ?? this._state.availableProviders;
+    this._state = {
+      ...this._state,
+      ...partial,
+      preferredProviderMissing: this._isPreferredProviderMissing(nextAvailable.length),
+      lastUpdated: Date.now(),
+    };
     this._countNetworkSwitch();
     if (opts.notify !== false) this._notify();
   }

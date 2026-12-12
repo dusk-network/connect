@@ -421,6 +421,8 @@ export type DuskWalletState = {
   providerInfo: DuskProviderInfo | null;
   /** All discovered wallet providers */
   availableProviders: DuskProviderInfo[];
+  /** True when a saved or explicit preferred provider did not match any available provider */
+  preferredProviderMissing?: boolean;
   /** Whether the origin is authorized/connected */
   authorized: boolean;
   /** Accounts derived from `profiles`. Convenience only; profiles are canonical. */

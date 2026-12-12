@@ -2047,4 +2047,122 @@ describe("DuskWallet multi-transport providers (extension + web + mobile)", () =
     await wStale.refresh();
     expect(wStale.state.authorized).toBe(false);
   });
+
+  it("preserves delayed-inpage silent reconnect across saved preferences, second refreshes, locked autoRefresh:false, and exposes preferredProviderMissing", async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. Saved preference + unlocked extension answering dusk_profiles before DUSK_PROVIDER_STATE flips isAuthorized:
+      //    both initial ready() and a subsequent refresh() keep authorized:true.
+      const storage1 = makeStorage();
+      storage1.set(DUSK_SELECTED_PROVIDER_STORAGE_KEY, JSON.stringify({ version: 1, rdns: "network.dusk.wallet" }));
+      const bus1 = makeBus();
+      const delayedUnlocked: DuskProviderDetail = {
+        info: { uuid: "ext-saved-unlocked", name: "Dusk Wallet", icon: "", rdns: "network.dusk.wallet" },
+        provider: {
+          isDusk: true,
+          isConnected: () => true,
+          chainId: "dusk:2",
+          isAuthorized: false,
+          profiles: [],
+          request: vi.fn(async ({ method }: { method: string }) =>
+            method === "dusk_profiles" ? [{ profileId: "p0", account: ACCOUNT }] : method === "dusk_chainId" ? "dusk:2" : null
+          ) as any,
+          on() {}, once() {}, removeListener() {}, off() {}, removeAllListeners() {},
+        },
+      };
+      bus1.announce(delayedUnlocked);
+      const wSaved = createDuskWallet({ waitForProvider: false, providers: [makeMobileProvider("mob-saved").detail] });
+      disposers.push(() => wSaved.destroy());
+      await wSaved.ready();
+      expect(wSaved.state.providerId).toBe("ext-saved-unlocked");
+      expect(wSaved.state.authorized).toBe(true);
+      expect(wSaved.state.preferredProviderMissing).toBe(false);
+      await wSaved.refresh();
+      expect(wSaved.state.authorized).toBe(true);
+      expect(wSaved.state.selectedAddress).toBe(ACCOUNT);
+
+      // 2. Saved preference + locked extension whose DUSK_PROVIDER_STATE arrives silently at 120ms:
+      //    bounded zero-RPC watcher flips authorized:true without any connect event.
+      const storage2 = makeStorage();
+      storage2.set(DUSK_SELECTED_PROVIDER_STORAGE_KEY, JSON.stringify({ version: 1, rdns: "network.dusk.wallet" }));
+      const bus2 = makeBus();
+      let savedLockedAuth = false;
+      const delayedSavedLocked: DuskProviderDetail = {
+        info: { uuid: "ext-saved-locked", name: "Dusk Wallet", icon: "", rdns: "network.dusk.wallet" },
+        provider: {
+          isDusk: true,
+          isConnected: () => true,
+          chainId: "dusk:2",
+          get isAuthorized() { return savedLockedAuth; },
+          profiles: [],
+          request: vi.fn(async ({ method }: { method: string }) =>
+            method === "dusk_profiles" ? [] : method === "dusk_chainId" ? "dusk:2" : null
+          ) as any,
+          on() {}, once() {}, removeListener() {}, off() {}, removeAllListeners() {},
+        },
+      };
+      bus2.announce(delayedSavedLocked);
+      const wSavedLocked = createDuskWallet({ waitForProvider: false, providers: [makeMobileProvider("mob-saved-locked").detail] });
+      disposers.push(() => wSavedLocked.destroy());
+      await wSavedLocked.ready();
+      expect(wSavedLocked.state.providerId).toBe("ext-saved-locked");
+      expect(wSavedLocked.state.authorized).toBe(false);
+      savedLockedAuth = true;
+      await vi.advanceTimersByTimeAsync(200);
+      expect(wSavedLocked.state.authorized).toBe(true);
+      expect(wSavedLocked.state.profiles).toEqual([]);
+
+      // 3. No saved preference + locked extension + autoRefresh:false + explicit refresh():
+      //    starts watcher on explicit refresh() and adopts extension when DUSK_PROVIDER_STATE flips silently.
+      makeStorage();
+      const bus3 = makeBus();
+      let noAutoAuth = false;
+      const delayedNoAuto: DuskProviderDetail = {
+        info: { uuid: "ext-noauto-locked", name: "Dusk Wallet", icon: "", rdns: "network.dusk.wallet" },
+        provider: {
+          isDusk: true,
+          isConnected: () => true,
+          chainId: "dusk:2",
+          get isAuthorized() { return noAutoAuth; },
+          profiles: [],
+          request: vi.fn(async ({ method }: { method: string }) =>
+            method === "dusk_profiles" ? [] : method === "dusk_chainId" ? "dusk:2" : null
+          ) as any,
+          on() {}, once() {}, removeListener() {}, off() {}, removeAllListeners() {},
+        },
+      };
+      bus3.announce(delayedNoAuto);
+      const wNoAuto = createDuskWallet({
+        waitForProvider: false,
+        autoRefresh: false,
+        providers: [makeMobileProvider("mob-noauto").detail],
+      });
+      disposers.push(() => wNoAuto.destroy());
+      await wNoAuto.ready();
+      expect(delayedNoAuto.provider.request).not.toHaveBeenCalled();
+      await wNoAuto.refresh();
+      expect(wNoAuto.state.providerId).toBeNull();
+      noAutoAuth = true;
+      await vi.advanceTimersByTimeAsync(200);
+      expect(wNoAuto.state.providerId).toBe("ext-noauto-locked");
+      expect(wNoAuto.state.authorized).toBe(true);
+
+      // 4. preferredProviderMissing is true even when 2+ alternatives remain, and clears on selectProvider.
+      const storage4 = makeStorage();
+      storage4.set(DUSK_SELECTED_PROVIDER_STORAGE_KEY, JSON.stringify({ version: 1, rdns: "com.gone.wallet" }));
+      const bus4 = makeBus();
+      bus4.announce(makeExt("ext-remaining", { authorized: false }));
+      const mobRemaining = makeMobileProvider("mob-remaining");
+      const wMissing = createDuskWallet({ waitForProvider: false, providers: [mobRemaining.detail] });
+      disposers.push(() => wMissing.destroy());
+      await wMissing.ready();
+      expect(wMissing.state.availableProviders).toHaveLength(2);
+      expect(wMissing.state.providerId).toBeNull();
+      expect(wMissing.state.preferredProviderMissing).toBe(true);
+      await wMissing.selectProvider("mob-remaining");
+      expect(wMissing.state.preferredProviderMissing).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
