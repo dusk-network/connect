@@ -144,6 +144,15 @@ export function announceDuskProvider(detail: DuskProviderDetail): void {
   window.dispatchEvent(makeDuskAnnounceProviderEvent(detail));
 }
 
+/** Strip non-extension transport claims from untrusted window announcements. */
+function normalizeAnnouncedDetail(detail: DuskProviderDetail): DuskProviderDetail {
+  const normalized = normalizeDuskProviderDetail(detail);
+  if (normalized.info.transport && normalized.info.transport !== "extension") {
+    delete normalized.info.transport;
+  }
+  return normalized;
+}
+
 /** Request currently available Dusk providers and collect their announcements. */
 export function requestDuskProviders(opts: RequestDuskProvidersOptions = {}): Promise<DuskProviderDetail[]> {
   if (typeof window === "undefined") return Promise.resolve([]);
@@ -168,7 +177,7 @@ export function requestDuskProviders(opts: RequestDuskProvidersOptions = {}): Pr
     const onAnnounce = (event: Event) => {
       const detail = (event as CustomEvent<unknown>).detail;
       if (!isDuskProviderDetail(detail)) return;
-      const normalized = normalizeDuskProviderDetail(detail);
+      const normalized = normalizeAnnouncedDetail(detail);
       if (!normalized.info.uuid) return;
       registerDiscoveredProvider(byId, normalized);
     };
@@ -222,7 +231,7 @@ export function subscribeDuskProviders(
   const onAnnounce = (event: Event) => {
     const detail = (event as CustomEvent<unknown>).detail;
     if (!isDuskProviderDetail(detail)) return;
-    listener(normalizeDuskProviderDetail(detail));
+    listener(normalizeAnnouncedDetail(detail));
   };
 
   window.addEventListener(DUSK_ANNOUNCE_PROVIDER_EVENT, onAnnounce as EventListener);

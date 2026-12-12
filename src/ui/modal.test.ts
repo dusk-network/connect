@@ -526,6 +526,58 @@ describe("connect modal", () => {
     primary.click();
     await Promise.resolve();
     expect(prepareProviderGesture).toHaveBeenCalledTimes(1);
+    expect(prepareProviderGesture).toHaveBeenCalledWith("web-1");
     expect(connect).toHaveBeenCalledTimes(1);
+  });
+
+  it("publishes selection immediately, disables primary while switching, and labels untagged configured providers as Available", async () => {
+    let resolveSlowProfiles!: (v: any) => void;
+    const slowMobileProvider = createMockProvider({
+      authorized: false,
+      accounts: [],
+      responses: {
+        dusk_profiles: new Promise((resolve) => {
+          resolveSlowProfiles = resolve;
+        }),
+      },
+    });
+    const prepMobile = vi.fn(() => true);
+    (slowMobileProvider as any).prepareFromGesture = prepMobile;
+    const untaggedConfigured = {
+      info: { uuid: "custom-1", name: "Custom Wallet", rdns: "app.custom", icon: "" },
+      provider: createMockProvider({ authorized: false, accounts: [] }),
+    };
+    const mobileDetail = {
+      info: { uuid: "mob-slow", name: "Dusk Mobile", rdns: "network.dusk.mobile", icon: "", transport: "mobile" as const },
+      provider: slowMobileProvider,
+    };
+    const wallet = createDuskWallet({
+      waitForProvider: false,
+      providers: [untaggedConfigured, mobileDetail],
+    });
+    onTestFinished(() => wallet.destroy());
+    await wallet.ready();
+    await wallet.selectProvider("custom-1");
+
+    const modal = createDuskConnectModal(wallet);
+    onTestFinished(() => modal.destroy());
+    modal.open();
+
+    // Untagged configured provider gets transport "custom" -> labeled "Available" when unselected.
+    const mobRow = document.querySelector<HTMLButtonElement>('[data-provider-id="mob-slow"]')!;
+    mobRow.click();
+    await Promise.resolve();
+
+    // Selection is published immediately and primary button is disabled until selectProvider finishes.
+    expect(document.querySelector('[data-selected="true"]')?.getAttribute("data-provider-id")).toBe("mob-slow");
+    expect(document.querySelector('[data-provider-id="custom-1"] .dconnect-provider-tag')?.textContent).toBe("Available");
+    const primary = document.querySelector<HTMLButtonElement>("#dwcPrimary")!;
+    expect(primary.disabled).toBe(true);
+    primary.click();
+    expect(prepMobile).not.toHaveBeenCalled();
+
+    resolveSlowProfiles([]);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(primary.disabled).toBe(false);
   });
 });

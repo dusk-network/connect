@@ -351,6 +351,9 @@ export interface DuskProvider {
 
   /** True after a successful connection approval for the current origin */
   readonly isAuthorized: boolean;
+
+  /** Optional transport-agnostic busy indicator (e.g., an active popup, QR relay, or mobile handoff). */
+  readonly isBusy?: boolean;
 }
 
 /** Discovery event payload pairing wallet metadata with its provider object. */

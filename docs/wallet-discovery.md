@@ -78,6 +78,7 @@ Expected semantics:
 - `name`: human-readable wallet name shown in pickers
 - `icon`: image data URI recommended for wallet selection UIs
 - `rdns`: stable, self-attested product identifier such as `network.dusk.wallet`
+- `transport` *(optional)*: transport category (`"extension" | "web" | "mobile" | "custom"`). Window-announced providers are always treated as extensions (non-`"extension"` transport values are stripped on announcement); dApp-configured providers passed via `DuskWalletOptions.providers` preserve their declared transport (defaulting untagged configured providers to `"custom"`).
 
 Wallets MUST generate a fresh UUIDv4 for each provider instance/page, and MUST
 reuse that UUID and provider object on subsequent announcements. Do not reuse a

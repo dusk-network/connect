@@ -130,6 +130,7 @@ export function createDuskConnectModal(wallet: DuskWallet, options: DuskConnectM
   let unsub: (() => void) | null = null;
   let open = false;
   let closing = false;
+  let selecting = 0;
   let closeTimer: number | null = null;
   let lastStatus: Status | null = null;
 
@@ -835,7 +836,16 @@ export function createDuskConnectModal(wallet: DuskWallet, options: DuskConnectM
       if (action === "select-provider") {
         const providerId = btn.getAttribute("data-provider-id") || "";
         if (!providerId) return;
-        await wallet.selectProvider(providerId);
+        selecting++;
+        update(wallet.state);
+        try {
+          await wallet.selectProvider(providerId);
+        } catch {
+          // Selection failures (e.g. cancelled/superseded switch or timeout) leave current wallet state intact.
+        } finally {
+          selecting = Math.max(0, selecting - 1);
+          update(wallet.state);
+        }
         return;
       }
 
@@ -846,6 +856,7 @@ export function createDuskConnectModal(wallet: DuskWallet, options: DuskConnectM
       }
 
       if (action === "primary") {
+        if (selecting > 0) return;
         if (status === "missing") {
           await wallet.discoverProviders({ timeoutMs: 250 }).catch(() => []);
           toast("Wallets refreshed. Reload this page if you just installed one.");
@@ -860,7 +871,7 @@ export function createDuskConnectModal(wallet: DuskWallet, options: DuskConnectM
           return;
         }
 
-        wallet.prepareProviderGesture?.(undefined);
+        wallet.prepareProviderGesture?.(st.providerId);
         await wallet.connect(options.connectOptions);
       }
     });
@@ -935,7 +946,7 @@ export function createDuskConnectModal(wallet: DuskWallet, options: DuskConnectM
       $primary.classList.toggle("dconnect-btn-destructive", status === "connected");
       $primary.classList.toggle("dconnect-btn-primary", status !== "connected");
       $primary.textContent = needsSelection ? "Select wallet" : PRIMARY_TEXT[status];
-      $primary.disabled = needsSelection;
+      $primary.disabled = needsSelection || selecting > 0;
     }
 
     if ($hint) {

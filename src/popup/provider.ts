@@ -255,7 +255,12 @@ function makeOutcomeUnknownError(prefix: string, req?: Pick<InFlightRequest, "re
 
 /** Type guard identifying a {@link DuskWebPopupProvider}. */
 export function isWebPopupProvider(value: unknown): value is DuskWebPopupProvider {
-  return typeof value === "object" && value !== null && (value as Record<PropertyKey, unknown>)[WEB_POPUP_BRAND] === true;
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as Record<PropertyKey, unknown>)[WEB_POPUP_BRAND] === true &&
+    typeof (value as Record<PropertyKey, unknown>).prepareFromGesture === "function"
+  );
 }
 
 /** Create a hardened cross-origin web-wallet popup {@link DuskProvider}. */
