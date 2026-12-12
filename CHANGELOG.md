@@ -10,7 +10,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Added
 
 - Added `DuskWalletOptions.providers` so dApps can register first-class non-extension wallet transports (such as standalone Dusk Web Wallet or a future mobile relay/QR provider) alongside discovered browser extensions, listed immediately from construction and ordered deterministically (`extension` → `web` → `mobile` → `custom`).
-- Added `DuskProviderTransport`, `DUSK_PROVIDER_TRANSPORTS`, `isDuskProviderTransport`, optional `DuskProviderInfo.transport`, and optional `DuskProvider.isBusy`.
+- Added `DuskProviderTransport`, `DUSK_PROVIDER_TRANSPORTS`, `isDuskProviderTransport`, optional `DuskProviderInfo.transport`, optional `DuskProvider.isBusy`, and optional `DuskWalletState.preferredProviderMissing`.
 - Added `DuskWallet.prepareProviderGesture(providerId?, options?)` to synchronously prepare trusted configured/fallback/explicit gesture-gated providers inside click/tap handlers without invoking methods on untrusted announced extensions.
 - Added returning-extension continuity when `providers` is configured alongside a single browser extension and no saved preference exists (reconnecting unlocked and locked authorized extensions via a bounded `dusk_profiles` probe, without duplicating profile reads or violating `autoRefresh: false`).
 

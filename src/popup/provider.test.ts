@@ -2161,6 +2161,102 @@ describe("DuskWallet multi-transport providers (extension + web + mobile)", () =
       expect(wMissing.state.preferredProviderMissing).toBe(true);
       await wMissing.selectProvider("mob-remaining");
       expect(wMissing.state.preferredProviderMissing).toBe(false);
+
+      // 5. Disconnected extension re-selected in chooser + stale dusk_profiles + rejected connect(4001)
+      //    stays authorized:false across refreshes until user actually approves reconnection.
+      makeStorage();
+      const bus5 = makeBus();
+      let ext5Auth = true;
+      let rejectExt5Connect = true;
+      const ext5: DuskProviderDetail = {
+        info: { uuid: "ext-reselect-disc", name: "Dusk Wallet", icon: "", rdns: "network.dusk.wallet" },
+        provider: {
+          isDusk: true,
+          isConnected: () => true,
+          chainId: "dusk:2",
+          get isAuthorized() { return ext5Auth; },
+          profiles: [{ profileId: "p0", account: ACCOUNT }],
+          request: vi.fn(async ({ method }: { method: string }) => {
+            if (method === "dusk_profiles") return [{ profileId: "p0", account: ACCOUNT }];
+            if (method === "dusk_chainId") return "dusk:2";
+            if (method === "dusk_disconnect") { ext5Auth = false; return true; }
+            if (method === "dusk_requestProfiles") {
+              if (rejectExt5Connect) {
+                rejectExt5Connect = false;
+                throw Object.assign(new Error("User rejected"), { code: 4001 });
+              }
+              ext5Auth = true;
+              return [{ profileId: "p0", account: ACCOUNT }];
+            }
+            return null;
+          }) as any,
+          on() {}, once() {}, removeListener() {}, off() {}, removeAllListeners() {},
+        },
+      };
+      bus5.announce(ext5);
+      const wDiscRetry = createDuskWallet({ waitForProvider: false, providers: [makeMobileProvider("mob-disc-retry").detail] });
+      disposers.push(() => wDiscRetry.destroy());
+      await wDiscRetry.ready();
+      expect(wDiscRetry.state.authorized).toBe(true);
+      await wDiscRetry.disconnect();
+      expect(wDiscRetry.state.authorized).toBe(false);
+      await wDiscRetry.selectProvider("ext-reselect-disc");
+      expect(wDiscRetry.state.authorized).toBe(false);
+      await expect(wDiscRetry.connect()).rejects.toMatchObject({ code: 4001 });
+      expect(wDiscRetry.state.authorized).toBe(false);
+      await wDiscRetry.refresh();
+      expect(wDiscRetry.state.authorized).toBe(false);
+      await wDiscRetry.connect();
+      expect(wDiscRetry.state.authorized).toBe(true);
+
+      // 6. Saved preference extension announced AFTER ready() refreshes & watches delayed auth,
+      //    and a second unrelated extension announcing does NOT cancel the selected provider's watcher.
+      const storage6 = makeStorage();
+      storage6.set(DUSK_SELECTED_PROVIDER_STORAGE_KEY, JSON.stringify({ version: 1, rdns: "network.dusk.wallet" }));
+      const bus6 = makeBus();
+      const wLateSaved = createDuskWallet({ waitForProvider: false, providers: [makeMobileProvider("mob-late-saved").detail] });
+      disposers.push(() => wLateSaved.destroy());
+      await wLateSaved.ready();
+      expect(wLateSaved.state.providerId).toBeNull();
+      expect(wLateSaved.state.preferredProviderMissing).toBe(true);
+      let lateSavedAuth = false;
+      const lateSavedExt: DuskProviderDetail = {
+        info: { uuid: "ext-late-saved", name: "Dusk Wallet", icon: "", rdns: "network.dusk.wallet" },
+        provider: {
+          isDusk: true,
+          isConnected: () => true,
+          chainId: "dusk:2",
+          get isAuthorized() { return lateSavedAuth; },
+          profiles: [],
+          request: vi.fn(async ({ method }: { method: string }) =>
+            method === "dusk_profiles" ? [] : method === "dusk_chainId" ? "dusk:2" : null
+          ) as any,
+          on() {}, once() {}, removeListener() {}, off() {}, removeAllListeners() {},
+        },
+      };
+      bus6.announce(lateSavedExt);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(wLateSaved.state.providerId).toBe("ext-late-saved");
+      expect(wLateSaved.state.preferredProviderMissing).toBe(false);
+      // Announce a second unrelated extension while lateSavedExt's hydration watcher is active.
+      bus6.announce(makeExt("ext-other-unrelated", { rdns: "com.other.wallet", authorized: false }));
+      lateSavedAuth = true;
+      await vi.advanceTimersByTimeAsync(200);
+      expect(wLateSaved.state.providerId).toBe("ext-late-saved");
+      expect(wLateSaved.state.authorized).toBe(true);
+
+      // 7. Ambiguous saved RDNS (2 providers share same RDNS) keeps providerId:null with preferredProviderMissing:false.
+      const storage7 = makeStorage();
+      storage7.set(DUSK_SELECTED_PROVIDER_STORAGE_KEY, JSON.stringify({ version: 1, rdns: "network.dusk.wallet" }));
+      const bus7 = makeBus();
+      bus7.announce(makeExt("ext-dup-1", { rdns: "network.dusk.wallet", authorized: false }));
+      bus7.announce(makeExt("ext-dup-2", { rdns: "network.dusk.wallet", authorized: false }));
+      const wAmbig = createDuskWallet({ waitForProvider: false });
+      disposers.push(() => wAmbig.destroy());
+      await wAmbig.ready();
+      expect(wAmbig.state.providerId).toBeNull();
+      expect(wAmbig.state.preferredProviderMissing).toBe(false);
     } finally {
       vi.useRealTimers();
     }

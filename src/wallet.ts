@@ -238,6 +238,7 @@ export class DuskWallet {
   private _notifyGen = 0;
   private _reconnectWatchCleanups = new Set<() => void>();
   private _capWaitCancelers = new Set<() => void>();
+  private _disconnectedProviders = new WeakSet<DuskProvider>();
   private _extensionProbes = new WeakMap<
     DuskProvider,
     Promise<{ profiles: DuskProfile[] | null; authorized: boolean; error: unknown | null }>
@@ -342,6 +343,9 @@ export class DuskWallet {
 
   private _onConnect = () => {
     if (!this._provider) return;
+    if (this._provider.isAuthorized === true) {
+      this._disconnectedProviders.delete(this._provider);
+    }
     // The event is a hint, not a permission grant or authoritative chain snapshot.
     this._hydrateFromProvider(this._provider, { notify: false });
     this._notify();
@@ -350,6 +354,7 @@ export class DuskWallet {
 
   private _onDisconnect = (_payload: DuskProviderEventMap["disconnect"]) => {
     this._suppressAutoReconnect = true;
+    if (this._provider) this._disconnectedProviders.add(this._provider);
     this._clearReconnectWatchers();
     this._sessionEpoch++;
     if (this._preparedGestureProvider === this._provider) {
@@ -445,7 +450,14 @@ export class DuskWallet {
       if (this._maybeReleaseConfiguredAutoSelection()) return;
       if (this._readySettled && !this._provider && !this._explicitProvider) {
         this._autoSelectDiscoveredProvider({ notify: false });
-        if (autoRefresh && !this._provider && !this._preferredProviderId && !this._preferredProviderRdns) {
+        if (this._provider) {
+          this._notify();
+          if (autoRefresh) {
+            void this._refresh().catch(() => {});
+          }
+          return;
+        }
+        if (autoRefresh && !this._preferredProviderId && !this._preferredProviderRdns) {
           void this._maybeReconnectSingleAuthorizedExtension({ notify: true, refresh: true });
         }
       }
@@ -607,7 +619,7 @@ export class DuskWallet {
 
   private _registerDiscoveredProvider(detail: DuskProviderDetail, opts: { notify?: boolean } = {}): boolean {
     if (!registerDiscoveredProvider(this._providers, detail)) return false;
-    if (this._reconnectWatchCleanups.size > 0 && this._providers.size - this._configuredIds.size > 1) {
+    if (!this._provider && this._reconnectWatchCleanups.size > 0 && this._providers.size - this._configuredIds.size > 1) {
       this._clearReconnectWatchers();
     }
     const retained = this._providers.get(detail.info.uuid)!;
@@ -922,6 +934,7 @@ export class DuskWallet {
     if (
       this._destroyed ||
       this._suppressAutoReconnect ||
+      this._disconnectedProviders.has(p) ||
       this._provider !== p ||
       this._selectionEpoch !== epoch ||
       this._sessionEpoch !== sessionEpoch ||
@@ -942,6 +955,7 @@ export class DuskWallet {
     const isStillValid = () =>
       !this._destroyed &&
       !this._suppressAutoReconnect &&
+      !this._disconnectedProviders.has(p) &&
       this._provider === p &&
       this._selectionEpoch === epoch &&
       this._sessionEpoch === sessionEpoch;
@@ -1589,10 +1603,14 @@ export class DuskWallet {
     const nextProfiles = this._profilesFrom(profiles);
     // Real extensions can answer dusk_profiles before their initial DUSK_PROVIDER_STATE push
     // flips isAuthorized from boolean false to true; non-boolean values are never coerced,
-    // and explicit/provider disconnects are never undone by stale profiles.
+    // and explicit/provider disconnects are never undone by stale profiles even after reselection.
+    const disconnectedProvider = this._suppressAutoReconnect || this._disconnectedProviders.has(p);
     const authorized =
       p.isAuthorized === true ||
-      (!this._suppressAutoReconnect && p.isAuthorized === false && nextProfiles.length > 0);
+      (!disconnectedProvider && p.isAuthorized === false && nextProfiles.length > 0);
+    if (p.isAuthorized === true) {
+      this._disconnectedProviders.delete(p);
+    }
     this._patch(
       {
         chainId: nextChainId,
@@ -1604,7 +1622,7 @@ export class DuskWallet {
     );
     this._setProfiles(nextProfiles, { notify: false });
     this._notify();
-    if (!authorized && !this._suppressAutoReconnect) {
+    if (!authorized && !disconnectedProvider) {
       this._watchSelectedExtensionAuth(p, epoch, sessionEpoch);
     }
 
@@ -1631,6 +1649,7 @@ export class DuskWallet {
       );
       this._assertCurrentSelection(provider, epoch, sessionEpoch);
       this._suppressAutoReconnect = false;
+      this._disconnectedProviders.delete(provider);
       this._clearReconnectWatchers();
       const profiles = this._profilesFrom(profilesRaw);
 
@@ -1649,6 +1668,7 @@ export class DuskWallet {
     return await this._withInteractive(
       provider,
       async () => {
+        this._disconnectedProviders.add(provider);
         this._clearReconnectWatchers();
         // Discard older reads as soon as revocation is requested, even if the RPC
         // later fails. Do not let its delayed completion clear a newer connection.
@@ -1943,12 +1963,15 @@ export class DuskWallet {
   }
 
   private _isPreferredProviderMissing(availableCount = this._state.availableProviders.length): boolean {
-    return Boolean(
-      this._readySettled &&
-      !this._provider &&
-      availableCount > 0 &&
-      (this._preferredProviderId || this._preferredProviderRdns)
-    );
+    if (!this._readySettled || this._provider || availableCount === 0) return false;
+    if (this._preferredProviderId) return !this._providers.has(this._preferredProviderId);
+    if (this._preferredProviderRdns) {
+      for (const detail of this._providers.values()) {
+        if (detail.info.rdns === this._preferredProviderRdns) return false;
+      }
+      return true;
+    }
+    return false;
   }
 
   private _patch(partial: Partial<DuskWalletState>, opts: { notify?: boolean } = {}) {
