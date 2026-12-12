@@ -2018,5 +2018,33 @@ describe("DuskWallet multi-transport providers (extension + web + mobile)", () =
     await new Promise((r) => setTimeout(r, 15));
     expect(wFbLate.providerInfo?.rdns).toBe("network.dusk.web-wallet");
     expect(wFbLate.state.authorized).toBe(false);
+
+    // Regular refresh() after disconnect keeps authorized:false when provider.isAuthorized is false
+    // even if a stale dusk_profiles response still returns profiles.
+    const staleHandlers = new Map<string, Set<(p: any) => void>>();
+    let staleAuth = true;
+    const staleProvider: DuskProvider = {
+      isDusk: true,
+      isConnected: () => true,
+      chainId: "dusk:2",
+      get isAuthorized() { return staleAuth; },
+      profiles: [{ profileId: "p0", account: ACCOUNT }],
+      request: vi.fn(async ({ method }: { method: string }) =>
+        method === "dusk_profiles" ? [{ profileId: "p0", account: ACCOUNT }] : method === "dusk_chainId" ? "dusk:2" : null
+      ) as any,
+      on(ev, fn) { let s = staleHandlers.get(ev); if (!s) staleHandlers.set(ev, (s = new Set())); s.add(fn); },
+      once() {},
+      removeListener(ev, fn) { staleHandlers.get(ev)?.delete(fn); },
+      off(ev, fn) { staleHandlers.get(ev)?.delete(fn); },
+      removeAllListeners() { staleHandlers.clear(); },
+    };
+    const wStale = createDuskWallet({ provider: staleProvider, waitForProvider: false, autoRefresh: false });
+    disposers.push(() => wStale.destroy());
+    await wStale.refresh();
+    expect(wStale.state.authorized).toBe(true);
+    staleAuth = false;
+    for (const fn of staleHandlers.get("disconnect") ?? []) fn({ code: 4900, message: "Disconnected" });
+    await wStale.refresh();
+    expect(wStale.state.authorized).toBe(false);
   });
 });

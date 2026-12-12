@@ -1517,9 +1517,12 @@ export class DuskWallet {
         }
       : this._state.node;
     const nextProfiles = this._profilesFrom(profiles);
-    // Real extensions can answer dusk_profiles before their initial DUSK_PROVIDER_STATE push
-    // flips isAuthorized from boolean false to true; non-boolean values are still never coerced.
-    const authorized = p.isAuthorized === true || (p.isAuthorized === false && nextProfiles.length > 0);
+    // Real extensions adopted via startup probing can answer dusk_profiles before their initial
+    // DUSK_PROVIDER_STATE push flips isAuthorized from boolean false to true; non-boolean values
+    // are never coerced, and regular refreshes / post-disconnect reads still trust isAuthorized.
+    const authorized =
+      p.isAuthorized === true ||
+      (preloadedProfiles !== undefined && p.isAuthorized === false && nextProfiles.length > 0 && !this._suppressAutoReconnect);
     this._patch(
       {
         chainId: nextChainId,
