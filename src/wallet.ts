@@ -239,6 +239,8 @@ export class DuskWallet {
   private _reconnectWatchCleanups = new Set<() => void>();
   private _capWaitCancelers = new Set<() => void>();
   private _disconnectedProviders = new WeakSet<DuskProvider>();
+  private _disconnectingProviders = new WeakMap<DuskProvider, number>();
+  private _providerGrantEpoch = new WeakMap<DuskProvider, number>();
   private _extensionProbes = new WeakMap<
     DuskProvider,
     Promise<{ profiles: DuskProfile[] | null; authorized: boolean; error: unknown | null }>
@@ -251,7 +253,6 @@ export class DuskWallet {
   private _selectionEpoch = 0;
   private _sessionEpoch = 0;
   private _profilesEpoch = 0;
-  private _connectionIntent = 0;
   private _networkEpoch = 0;
   private _networkSwitchEpoch = 0;
   private _knownChain = "";
@@ -295,7 +296,7 @@ export class DuskWallet {
   }
 
   private _setProfiles(value: unknown, opts: { notify?: boolean } = {}) {
-    const profiles = this._profilesFrom(value);
+    const profiles = this._state.authorized ? this._profilesFrom(value) : [];
     const accounts = profiles.map((profile) => profile.account);
     const selectedProfile = profiles[0] ?? null;
     const selectedAddress = accounts[0] ?? null;
@@ -328,22 +329,26 @@ export class DuskWallet {
   }
 
   private _hydrateFromProvider(p: DuskProvider, opts: { notify?: boolean } = {}) {
+    const authorized = p.isAuthorized === true;
     this._patch(
       {
         installed: this._providers.size > 0 || Boolean(this._provider),
         chainId: p.chainId ?? this._state.chainId,
-        authorized: p.isAuthorized === true,
+        authorized,
       },
-      opts
+      { notify: false }
     );
-    if (Array.isArray(p.profiles)) {
+    if (!authorized) {
+      this._setProfiles([], { notify: false });
+    } else if (Array.isArray(p.profiles)) {
       this._setProfiles(p.profiles, { notify: false });
     }
+    if (opts.notify !== false) this._notify();
   }
 
   private _onConnect = () => {
     if (!this._provider) return;
-    if (this._provider.isAuthorized === true) {
+    if (this._provider.isAuthorized === true && !(this._disconnectingProviders.get(this._provider) ?? 0)) {
       this._disconnectedProviders.delete(this._provider);
     }
     // The event is a hint, not a permission grant or authoritative chain snapshot.
@@ -370,6 +375,18 @@ export class DuskWallet {
       (this._state.authorized || this._provider?.isAuthorized === true)
     ) {
       this._sessionEpoch++;
+    }
+    if (
+      !this._state.authorized &&
+      this._provider &&
+      this._provider.isAuthorized === true &&
+      !(this._disconnectingProviders.get(this._provider) ?? 0)
+    ) {
+      this._disconnectedProviders.delete(this._provider);
+      this._patch({ authorized: true }, { notify: false });
+      this._setProfiles(profiles, { notify: false });
+      this._notify();
+      return;
     }
     this._setProfiles(profiles);
   };
@@ -1604,11 +1621,10 @@ export class DuskWallet {
     // Real extensions can answer dusk_profiles before their initial DUSK_PROVIDER_STATE push
     // flips isAuthorized from boolean false to true; non-boolean values are never coerced,
     // and explicit/provider disconnects are never undone by stale profiles even after reselection.
-    const disconnectedProvider = this._suppressAutoReconnect || this._disconnectedProviders.has(p);
-    const authorized =
-      p.isAuthorized === true ||
-      (!disconnectedProvider && p.isAuthorized === false && nextProfiles.length > 0);
-    if (p.isAuthorized === true) {
+    const disconnecting = (this._disconnectingProviders.get(p) ?? 0) > 0;
+    const disconnectedProvider = this._isDisconnected(p);
+    const authorized = this._authorizedBy(p, nextProfiles);
+    if (p.isAuthorized === true && !disconnecting) {
       this._disconnectedProviders.delete(p);
     }
     this._patch(
@@ -1629,6 +1645,18 @@ export class DuskWallet {
     return { state: this._state, profilesEpoch: this._profilesEpoch };
   }
 
+  private _isDisconnected(p: DuskProvider): boolean {
+    return (
+      (this._disconnectingProviders.get(p) ?? 0) > 0 ||
+      this._suppressAutoReconnect ||
+      this._disconnectedProviders.has(p)
+    );
+  }
+
+  private _authorizedBy(p: DuskProvider, profiles: DuskProfile[]): boolean {
+    return p.isAuthorized === true || (!this._isDisconnected(p) && p.isAuthorized === false && profiles.length > 0);
+  }
+
   /** Prompt the user to connect (permission grant). */
   async connect(options?: ConnectOptions): Promise<DuskProfile[]> {
     return await this.requestProfiles(options);
@@ -1638,7 +1666,6 @@ export class DuskWallet {
   async requestProfiles(options?: ConnectOptions): Promise<DuskProfile[]> {
     const { provider, epoch } = this._captureSelection();
     return await this._withInteractive(provider, async () => {
-      this._connectionIntent++;
       const sessionEpoch = this._sessionEpoch;
       const params = options && Object.keys(options).length > 0 ? options : undefined;
       const profilesRaw = await this._requestForSelection<DuskProfile[]>(
@@ -1648,6 +1675,7 @@ export class DuskWallet {
         params
       );
       this._assertCurrentSelection(provider, epoch, sessionEpoch);
+      this._providerGrantEpoch.set(provider, (this._providerGrantEpoch.get(provider) ?? 0) + 1);
       this._suppressAutoReconnect = false;
       this._disconnectedProviders.delete(provider);
       this._clearReconnectWatchers();
@@ -1668,19 +1696,33 @@ export class DuskWallet {
     return await this._withInteractive(
       provider,
       async () => {
-        this._disconnectedProviders.add(provider);
+        const grantEpoch = this._providerGrantEpoch.get(provider) ?? 0;
+        this._disconnectingProviders.set(provider, (this._disconnectingProviders.get(provider) ?? 0) + 1);
         this._clearReconnectWatchers();
         // Discard older reads as soon as revocation is requested, even if the RPC
-        // later fails. Do not let its delayed completion clear a newer connection.
-        const sessionEpoch = ++this._sessionEpoch;
-        const connectionIntent = this._connectionIntent;
-        const res = await this._requestForSelection<boolean>(provider, epoch, "dusk_disconnect");
-        this._assertCurrentSelection(provider, epoch);
-        if (sessionEpoch === this._sessionEpoch && connectionIntent === this._connectionIntent) {
-          this._setDisconnected();
+        // later fails. Do not let its delayed completion clear a newer grant.
+        ++this._sessionEpoch;
+        try {
+          let res: boolean;
+          try {
+            res = await this._requestProvider<boolean>(provider, "dusk_disconnect");
+          } catch (error) {
+            this._assertCurrentSelection(provider, epoch);
+            throw error;
+          }
+          if (!this._destroyed && (this._providerGrantEpoch.get(provider) ?? 0) === grantEpoch) {
+            this._disconnectedProviders.add(provider);
+            if (this._provider === provider) {
+              this._setDisconnected();
+            }
+          }
+          this._assertCurrentSelection(provider, epoch);
+          return Boolean(res);
+        } finally {
+          const remaining = (this._disconnectingProviders.get(provider) ?? 1) - 1;
+          if (remaining > 0) this._disconnectingProviders.set(provider, remaining);
+          else this._disconnectingProviders.delete(provider);
         }
-        this._assertCurrentSelection(provider, epoch);
-        return Boolean(res);
       },
       { reconnectOnSettle: false }
     );
@@ -1691,7 +1733,14 @@ export class DuskWallet {
     const sessionEpoch = this._sessionEpoch;
     const profiles = await this._requestForSelection<DuskProfile[]>(provider, epoch, "dusk_profiles");
     this._assertCurrentSelection(provider, epoch, sessionEpoch);
-    const next = this._profilesFrom(profiles);
+    const read = this._profilesFrom(profiles);
+    if (!this._state.authorized && this._authorizedBy(provider, read)) {
+      if (provider.isAuthorized === true && !(this._disconnectingProviders.get(provider) ?? 0)) {
+        this._disconnectedProviders.delete(provider);
+      }
+      this._patch({ authorized: true }, { notify: false });
+    }
+    const next = this._state.authorized ? read : [];
     this._setProfiles(next, { notify: false });
     this._notify();
     this._assertCurrentSelection(provider, epoch, sessionEpoch);
@@ -1772,6 +1821,8 @@ export class DuskWallet {
           this._state.profiles.length > 0 && !matched && account
             ? [...profiles, { profileId: profileId || `account:${profiles.length}:${account}`, account, shieldedAddress: trimmed }]
             : profiles;
+        this._providerGrantEpoch.set(provider, (this._providerGrantEpoch.get(provider) ?? 0) + 1);
+        this._disconnectedProviders.delete(provider);
         this._patch(
           {
             authorized: true,
@@ -1982,6 +2033,17 @@ export class DuskWallet {
       partial.node = nodeUrl && typeof partial.node.chainId === "string"
         ? { chainId: partial.node.chainId, nodeUrl, networkName: typeof partial.node.networkName === "string" ? partial.node.networkName : "" }
         : null;
+    }
+    const nextAuthorized = partial.authorized !== undefined ? partial.authorized : this._state.authorized;
+    if (!nextAuthorized) {
+      if (partial.profiles?.length || this._state.profiles.length) {
+        partial.profiles = this._state.profiles.length === 0 ? this._state.profiles : [];
+      }
+      if (partial.accounts?.length || this._state.accounts.length) {
+        partial.accounts = this._state.accounts.length === 0 ? this._state.accounts : [];
+      }
+      if (partial.selectedProfile != null || this._state.selectedProfile !== null) partial.selectedProfile = null;
+      if (partial.selectedAddress != null || this._state.selectedAddress !== null) partial.selectedAddress = null;
     }
     // _setProfiles preserves the array for equivalent profile lists.
     if (

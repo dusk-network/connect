@@ -2204,10 +2204,147 @@ describe("DuskWallet multi-transport providers (extension + web + mobile)", () =
       expect(wDiscRetry.state.authorized).toBe(false);
       await expect(wDiscRetry.connect()).rejects.toMatchObject({ code: 4001 });
       expect(wDiscRetry.state.authorized).toBe(false);
+      expect(wDiscRetry.state.selectedProfile).toBeNull();
+      expect(wDiscRetry.state.profiles).toEqual([]);
       await wDiscRetry.refresh();
       expect(wDiscRetry.state.authorized).toBe(false);
+      expect(wDiscRetry.state.selectedProfile).toBeNull();
+      expect(wDiscRetry.state.profiles).toEqual([]);
       await wDiscRetry.connect();
       expect(wDiscRetry.state.authorized).toBe(true);
+
+      // 5b. Pending dusk_disconnect + concurrent refresh must preserve disconnect suppression and
+      //     keep unauthorized state profile-free across rejected connect, provider switches, lock,
+      //     in-flight/direct getProfiles, stale profilesChanged events, while still honoring an
+      //     explicitly approved newer connect().
+      const NEW_ACCOUNT = "dusk1newapprovedaccount";
+      for (const mode of [
+        "control",
+        "reject",
+        "switch",
+        "switch-back",
+        "lock",
+        "read",
+        "event",
+        "direct",
+        "approved",
+      ] as const) {
+        makeStorage();
+        const bus5b = makeBus();
+        let ext5bAuth = true;
+        let finishDisc5b!: () => void;
+        let resolveDelayedRead!: (profiles: DuskProfile[]) => void;
+        let delayProfilesRead = false;
+        const staleProfiles = [{ profileId: "p0", account: ACCOUNT }];
+        const ext5bHandlers = new Map<string, Set<(...args: any[]) => void>>();
+        const ext5b: DuskProviderDetail = {
+          info: { uuid: `ext-conc-${mode}`, name: "Dusk Wallet", icon: "", rdns: "network.dusk.wallet" },
+          provider: {
+            isDusk: true,
+            isConnected: () => true,
+            chainId: "dusk:2",
+            get isAuthorized() { return ext5bAuth; },
+            profiles: staleProfiles,
+            request: vi.fn(async ({ method }: { method: string }) => {
+              if (method === "dusk_profiles") {
+                if (delayProfilesRead) {
+                  return await new Promise<DuskProfile[]>((resolve) => { resolveDelayedRead = resolve; });
+                }
+                return staleProfiles;
+              }
+              if (method === "dusk_chainId") return "dusk:2";
+              if (method === "dusk_disconnect") {
+                await new Promise<void>((resolve) => { finishDisc5b = resolve; });
+                ext5bAuth = false;
+                return true;
+              }
+              if (method === "dusk_requestProfiles") {
+                if (mode === "approved") {
+                  ext5bAuth = true;
+                  return [{ profileId: "p1", account: NEW_ACCOUNT }];
+                }
+                throw Object.assign(new Error("User rejected"), { code: 4001 });
+              }
+              return null;
+            }) as any,
+            on(ev, fn) {
+              let set = ext5bHandlers.get(ev);
+              if (!set) ext5bHandlers.set(ev, (set = new Set()));
+              set.add(fn as any);
+            },
+            once() {},
+            removeListener(ev, fn) { ext5bHandlers.get(ev)?.delete(fn as any); },
+            off(ev, fn) { ext5bHandlers.get(ev)?.delete(fn as any); },
+            removeAllListeners() { ext5bHandlers.clear(); },
+          },
+        };
+        bus5b.announce(ext5b);
+        const otherId = `mob-conc-${mode}`;
+        const wConcDisc = createDuskWallet({ waitForProvider: false, providers: [makeMobileProvider(otherId).detail] });
+        disposers.push(() => wConcDisc.destroy());
+        await wConcDisc.ready();
+        expect(wConcDisc.state.authorized).toBe(true);
+        expect(wConcDisc.state.selectedProfile?.account).toBe(ACCOUNT);
+
+        const discPending = wConcDisc.disconnect().catch((error: unknown) => error);
+        await vi.advanceTimersByTimeAsync(1);
+        // Concurrent refresh while dusk_disconnect is still pending sees ext5bAuth === true.
+        await wConcDisc.refresh();
+        if (mode === "reject") await expect(wConcDisc.connect()).rejects.toMatchObject({ code: 4001 });
+        if (mode === "approved") await wConcDisc.connect();
+        if (mode === "switch" || mode === "switch-back") await wConcDisc.selectProvider(otherId);
+        if (mode === "switch-back") await wConcDisc.selectProvider(`ext-conc-${mode}`);
+        if (mode === "lock") {
+          for (const fn of ext5bHandlers.get("profilesChanged") ?? []) fn([]);
+        }
+        let pendingRead: Promise<DuskProfile[]> | null = null;
+        if (mode === "read") {
+          delayProfilesRead = true;
+          pendingRead = wConcDisc.getProfiles();
+          await vi.advanceTimersByTimeAsync(1);
+        }
+        finishDisc5b();
+        const discResult = await discPending;
+        if (mode === "switch" || mode === "switch-back") {
+          expect(discResult).toBeInstanceOf(Error);
+          expect((discResult as Error).name).toBe("DuskWalletProviderChangedError");
+        } else {
+          expect(discResult).toBe(true);
+        }
+        if (mode === "read" && pendingRead) {
+          delayProfilesRead = false;
+          resolveDelayedRead(staleProfiles);
+          expect(await pendingRead).toEqual([]);
+        }
+        if (mode === "direct") expect(await wConcDisc.getProfiles()).toEqual([]);
+        if (mode === "event") {
+          for (const fn of ext5bHandlers.get("profilesChanged") ?? []) fn(staleProfiles);
+        }
+        if (mode === "approved") {
+          expect(wConcDisc.state.authorized).toBe(true);
+          expect(wConcDisc.state.selectedProfile?.account).toBe(NEW_ACCOUNT);
+          continue;
+        }
+        expect(wConcDisc.state.authorized).toBe(false);
+        expect(wConcDisc.state.selectedProfile).toBeNull();
+        expect(wConcDisc.state.profiles).toEqual([]);
+
+        const seenDuringReselect: Array<{ authorized: boolean; profiles: number; selected: string | null }> = [];
+        const stopSeen5b = wConcDisc.subscribe((s) => {
+          seenDuringReselect.push({
+            authorized: s.authorized,
+            profiles: s.profiles.length,
+            selected: s.selectedProfile?.account ?? null,
+          });
+        });
+        await wConcDisc.selectProvider(`ext-conc-${mode}`);
+        await expect(wConcDisc.connect()).rejects.toMatchObject({ code: 4001 });
+        await wConcDisc.refresh();
+        stopSeen5b();
+        expect(seenDuringReselect.every((s) => !s.authorized && s.profiles === 0 && s.selected === null)).toBe(true);
+        expect(wConcDisc.state.authorized).toBe(false);
+        expect(wConcDisc.state.selectedProfile).toBeNull();
+      }
 
       // 6. Saved preference extension announced AFTER ready() refreshes & watches delayed auth,
       //    and a second unrelated extension announcing does NOT cancel the selected provider's watcher.
@@ -2235,8 +2372,7 @@ describe("DuskWallet multi-transport providers (extension + web + mobile)", () =
         },
       };
       bus6.announce(lateSavedExt);
-      await Promise.resolve();
-      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(1);
       expect(wLateSaved.state.providerId).toBe("ext-late-saved");
       expect(wLateSaved.state.preferredProviderMissing).toBe(false);
       // Announce a second unrelated extension while lateSavedExt's hydration watcher is active.
@@ -2257,6 +2393,200 @@ describe("DuskWallet multi-transport providers (extension + web + mobile)", () =
       await wAmbig.ready();
       expect(wAmbig.state.providerId).toBeNull();
       expect(wAmbig.state.preferredProviderMissing).toBe(false);
+
+      // 8. Public getProfiles()/getAccounts() and profilesChanged work with silent DUSK_PROVIDER_STATE
+      //    (both autoRefresh:false before/after the push, and after the hydration watcher expires).
+      const makeSilentStateExt = (uuid: string, initialAuth = false, initialProfiles: DuskProfile[] = []) => {
+        let auth = initialAuth;
+        let profiles = initialProfiles;
+        const handlers = new Map<string, Set<(...args: any[]) => void>>();
+        const detail: DuskProviderDetail = {
+          info: { uuid, name: "Dusk Wallet", icon: "", rdns: "network.dusk.wallet" },
+          provider: {
+            isDusk: true,
+            isConnected: () => true,
+            chainId: "dusk:2",
+            get isAuthorized() { return auth; },
+            get profiles() { return profiles; },
+            request: vi.fn(async ({ method }: { method: string }) => {
+              if (method === "dusk_profiles") return profiles;
+              if (method === "dusk_chainId") return "dusk:2";
+              return null;
+            }) as any,
+            on(ev, fn) {
+              let set = handlers.get(ev);
+              if (!set) handlers.set(ev, (set = new Set()));
+              set.add(fn as any);
+            },
+            once() {},
+            removeListener(ev, fn) { handlers.get(ev)?.delete(fn as any); },
+            off(ev, fn) { handlers.get(ev)?.delete(fn as any); },
+            removeAllListeners() { handlers.clear(); },
+          },
+        };
+        return {
+          detail,
+          setAuth(v: boolean) { auth = v; },
+          setProfiles(p: DuskProfile[]) { profiles = p; },
+          emitProfiles(p: DuskProfile[]) {
+            profiles = p;
+            for (const fn of handlers.get("profilesChanged") ?? []) fn(p);
+          },
+        };
+      };
+
+      // 8a. autoRefresh:false, getProfiles() before DUSK_PROVIDER_STATE push
+      makeStorage();
+      const ext8a = makeSilentStateExt("ext-8a", false, [{ profileId: "p0", account: ACCOUNT }]);
+      const w8a = createDuskWallet({ provider: ext8a.detail.provider, providerInfo: ext8a.detail.info, waitForProvider: false, autoRefresh: false });
+      disposers.push(() => w8a.destroy());
+      await w8a.ready();
+      expect(await w8a.getProfiles()).toEqual([{ profileId: "p0", account: ACCOUNT }]);
+      expect(w8a.state.authorized).toBe(true);
+      expect(w8a.state.selectedAddress).toBe(ACCOUNT);
+
+      // 8b. autoRefresh:false, silent DUSK_PROVIDER_STATE push sets isAuthorized:true before getProfiles()/getAccounts()
+      makeStorage();
+      const ext8b = makeSilentStateExt("ext-8b", false, [{ profileId: "p0", account: ACCOUNT }]);
+      const w8b = createDuskWallet({ provider: ext8b.detail.provider, providerInfo: ext8b.detail.info, waitForProvider: false, autoRefresh: false });
+      disposers.push(() => w8b.destroy());
+      await w8b.ready();
+      ext8b.setAuth(true);
+      expect(await w8b.getAccounts()).toEqual([ACCOUNT]);
+      expect(w8b.state.authorized).toBe(true);
+      expect(await w8b.getProfiles()).toEqual([{ profileId: "p0", account: ACCOUNT }]);
+
+      // 8c. Watcher expires while locked, then silent DUSK_PROVIDER_STATE sets isAuthorized:true and unlock emits profilesChanged
+      makeStorage();
+      const ext8c = makeSilentStateExt("ext-8c", false, []);
+      const w8c = createDuskWallet({ provider: ext8c.detail.provider, providerInfo: ext8c.detail.info, waitForProvider: false });
+      disposers.push(() => w8c.destroy());
+      await w8c.ready();
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(w8c.state.authorized).toBe(false);
+      // Silent state push + empty profilesChanged notifies authorized:true even when profiles stay []
+      const seen8c: boolean[] = [];
+      const stop8c = w8c.subscribe((s) => seen8c.push(s.authorized));
+      ext8c.setAuth(true);
+      ext8c.emitProfiles([]);
+      stop8c();
+      expect(seen8c.at(-1)).toBe(true);
+      // Unlock emits profilesChanged([acct0]) and restores profiles cleanly
+      const ext8c2 = makeSilentStateExt("ext-8c2", false, []);
+      const w8c2 = createDuskWallet({ provider: ext8c2.detail.provider, providerInfo: ext8c2.detail.info, waitForProvider: false });
+      disposers.push(() => w8c2.destroy());
+      await w8c2.ready();
+      await vi.advanceTimersByTimeAsync(2500);
+      ext8c2.setAuth(true);
+      ext8c2.emitProfiles([{ profileId: "p0", account: ACCOUNT }]);
+      expect(w8c2.state.authorized).toBe(true);
+      expect(w8c2.state.selectedAddress).toBe(ACCOUNT);
+
+      // 9. Cross-provider isolation: A's late disconnect resolution must NOT clear newly connected B,
+      //    while still keeping A suppressed when reselected.
+      makeStorage();
+      const bus9 = makeBus();
+      let extA9Auth = true;
+      let finishDiscA9!: () => void;
+      const extA9: DuskProviderDetail = {
+        info: { uuid: "ext-cross-a", name: "Wallet A", icon: "", rdns: "com.a.wallet" },
+        provider: {
+          isDusk: true,
+          isConnected: () => true,
+          chainId: "dusk:2",
+          get isAuthorized() { return extA9Auth; },
+          profiles: [{ profileId: "pA", account: ACCOUNT }],
+          request: vi.fn(async ({ method }: { method: string }) => {
+            if (method === "dusk_profiles") return [{ profileId: "pA", account: ACCOUNT }];
+            if (method === "dusk_chainId") return "dusk:2";
+            if (method === "dusk_disconnect") {
+              await new Promise<void>((resolve) => { finishDiscA9 = resolve; });
+              extA9Auth = false;
+              return true;
+            }
+            if (method === "dusk_requestProfiles") throw Object.assign(new Error("Rejected"), { code: 4001 });
+            return null;
+          }) as any,
+          on() {}, once() {}, removeListener() {}, off() {}, removeAllListeners() {},
+        },
+      };
+      const B_ACCOUNT = "dusk1providerbconnectedaccount";
+      let extB9Auth = false;
+      const extB9: DuskProviderDetail = {
+        info: { uuid: "mob-cross-b", name: "Wallet B", icon: "", rdns: "com.b.wallet", transport: "mobile" },
+        provider: {
+          isDusk: true,
+          isConnected: () => true,
+          chainId: "dusk:2",
+          get isAuthorized() { return extB9Auth; },
+          get profiles() { return extB9Auth ? [{ profileId: "pB", account: B_ACCOUNT }] : []; },
+          request: vi.fn(async ({ method }: { method: string }) => {
+            if (method === "dusk_profiles") return extB9Auth ? [{ profileId: "pB", account: B_ACCOUNT }] : [];
+            if (method === "dusk_chainId") return "dusk:2";
+            if (method === "dusk_requestProfiles") {
+              extB9Auth = true;
+              return [{ profileId: "pB", account: B_ACCOUNT }];
+            }
+            return null;
+          }) as any,
+          on() {}, once() {}, removeListener() {}, off() {}, removeAllListeners() {},
+        },
+      };
+      bus9.announce(extA9);
+      const wCross = createDuskWallet({ waitForProvider: false, providers: [extB9] });
+      disposers.push(() => wCross.destroy());
+      await wCross.ready();
+      expect(wCross.state.providerId).toBe("ext-cross-a");
+      expect(wCross.state.authorized).toBe(true);
+      const pendingDiscA9 = wCross.disconnect().catch((err: unknown) => err);
+      await vi.advanceTimersByTimeAsync(1);
+      await wCross.selectProvider("mob-cross-b");
+      await wCross.connect();
+      expect(wCross.state.providerId).toBe("mob-cross-b");
+      expect(wCross.state.authorized).toBe(true);
+      expect(wCross.state.selectedAddress).toBe(B_ACCOUNT);
+      finishDiscA9();
+      const resA9 = await pendingDiscA9;
+      expect(resA9).toBeInstanceOf(Error);
+      expect((resA9 as Error).name).toBe("DuskWalletProviderChangedError");
+      // B must remain completely untouched.
+      expect(wCross.state.providerId).toBe("mob-cross-b");
+      expect(wCross.state.authorized).toBe(true);
+      expect(wCross.state.selectedAddress).toBe(B_ACCOUNT);
+      // Reselecting A must remain suppressed.
+      await wCross.selectProvider("ext-cross-a");
+      expect(wCross.state.authorized).toBe(false);
+      expect(wCross.state.selectedProfile).toBeNull();
+
+      // 10. Failed dusk_disconnect RPC does not falsely mark a delayed-auth extension disconnected.
+      makeStorage();
+      const bus10 = makeBus();
+      const extFailDisc: DuskProviderDetail = {
+        info: { uuid: "ext-fail-disc", name: "Dusk Wallet", icon: "", rdns: "network.dusk.wallet" },
+        provider: {
+          isDusk: true,
+          isConnected: () => true,
+          chainId: "dusk:2",
+          isAuthorized: false,
+          profiles: [{ profileId: "p0", account: ACCOUNT }],
+          request: vi.fn(async ({ method }: { method: string }) => {
+            if (method === "dusk_profiles") return [{ profileId: "p0", account: ACCOUNT }];
+            if (method === "dusk_chainId") return "dusk:2";
+            if (method === "dusk_disconnect") throw new Error("Offline");
+            return null;
+          }) as any,
+          on() {}, once() {}, removeListener() {}, off() {}, removeAllListeners() {},
+        },
+      };
+      bus10.announce(extFailDisc);
+      const wFailDisc = createDuskWallet({ waitForProvider: false, providers: [makeMobileProvider("mob-fail-disc").detail] });
+      disposers.push(() => wFailDisc.destroy());
+      await wFailDisc.ready();
+      expect(wFailDisc.state.authorized).toBe(true);
+      await expect(wFailDisc.disconnect()).rejects.toThrow("Offline");
+      await wFailDisc.selectProvider("ext-fail-disc");
+      expect(wFailDisc.state.authorized).toBe(true);
+      expect(wFailDisc.state.selectedAddress).toBe(ACCOUNT);
     } finally {
       vi.useRealTimers();
     }
