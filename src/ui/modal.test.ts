@@ -580,4 +580,75 @@ describe("connect modal", () => {
     await new Promise((r) => setTimeout(r, 0));
     expect(primary.disabled).toBe(false);
   });
+
+  it("unblocks primary when a faster selection supersedes a slower one and reflects explicit refresh adoption on timeout", async () => {
+    let resolveSlow!: (v: any) => void;
+    const slow = {
+      info: { uuid: "slow-1", name: "Slow Wallet", rdns: "app.slow", icon: "" },
+      provider: createMockProvider({
+        authorized: false,
+        accounts: [],
+        responses: { dusk_profiles: new Promise((r) => { resolveSlow = r; }) },
+      }),
+    };
+    const fast = {
+      info: { uuid: "fast-1", name: "Fast Wallet", rdns: "app.fast", icon: "" },
+      provider: createMockProvider({ authorized: false, accounts: [] }),
+    };
+    const wallet = createDuskWallet({ waitForProvider: false, rememberLastUsedProvider: false, providers: [slow, fast] });
+    onTestFinished(() => wallet.destroy());
+    await wallet.ready();
+    const modal = createDuskConnectModal(wallet);
+    onTestFinished(() => modal.destroy());
+    modal.open();
+
+    const slowRow = document.querySelector<HTMLButtonElement>('[data-provider-id="slow-1"]')!;
+    const fastRow = document.querySelector<HTMLButtonElement>('[data-provider-id="fast-1"]')!;
+    const primary = document.querySelector<HTMLButtonElement>("#dwcPrimary")!;
+
+    slowRow.click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(primary.disabled).toBe(true);
+    // Even if disabled attribute is bypassed, click handler ignores primary while selection is active.
+    primary.disabled = false;
+    primary.click();
+    expect(slow.provider.request).not.toHaveBeenCalledWith(expect.objectContaining({ method: "dusk_requestProfiles" }));
+
+    // Superseding with fast wallet re-enables primary as soon as fast finishes, without waiting for slow.
+    document.querySelector<HTMLButtonElement>('[data-provider-id="fast-1"]')!.click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(wallet.provider).toBe(fast.provider);
+    expect(document.querySelector('[data-provider-id="fast-1"]')?.getAttribute("data-selected")).toBe("true");
+    expect(primary.disabled).toBe(false);
+    resolveSlow([]);
+    modal.destroy();
+
+    // Explicit refresh adoption notifies the modal even if dusk_chainId subsequently times out.
+    const ext = {
+      info: { uuid: "ext-refresh-timeout", name: "Ext", rdns: "app.ext", icon: "" },
+      provider: createMockProvider({
+        authorized: true,
+        accounts: ["dusk1abc"],
+        responses: { dusk_chainId: new Promise(() => {}) },
+      }),
+    };
+    const wallet2 = createDuskWallet({
+      waitForProvider: false,
+      rememberLastUsedProvider: false,
+      autoRefresh: false,
+      providerReadTimeoutMs: 30,
+      providers: [fast],
+    });
+    onTestFinished(() => wallet2.destroy());
+    await wallet2.ready();
+    const modal2 = createDuskConnectModal(wallet2);
+    onTestFinished(() => modal2.destroy());
+    modal2.open();
+
+    const { announceDuskProvider } = await import("../discovery.js");
+    announceDuskProvider(ext);
+    await expect(wallet2.refresh()).rejects.toMatchObject({ name: "DuskWalletRequestTimeoutError" });
+    expect(wallet2.state.providerId).toBe("ext-refresh-timeout");
+    expect(document.querySelector('[data-provider-id="ext-refresh-timeout"]')?.getAttribute("data-selected")).toBe("true");
+  });
 });
