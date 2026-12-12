@@ -348,6 +348,7 @@ export class DuskWallet {
   };
 
   private _onDisconnect = (_payload: DuskProviderEventMap["disconnect"]) => {
+    this._suppressAutoReconnect = true;
     this._sessionEpoch++;
     if (this._preparedGestureProvider === this._provider) {
       this._preparedGestureProvider = null;
@@ -885,8 +886,12 @@ export class DuskWallet {
         adoptFresh();
         return;
       }
-      if (!this._canReconnectExtension(candidate) || step >= delays.length) {
+      if (!this._canReconnectExtension(candidate)) {
         cleanup();
+        return;
+      }
+      if (step >= delays.length) {
+        timer = undefined;
         return;
       }
       timer = setTimeout(poll, delays[step++]!);
@@ -1168,6 +1173,7 @@ export class DuskWallet {
     if (
       this._destroyed ||
       this._explicitProvider ||
+      this._suppressAutoReconnect ||
       this._fallbackProvider === null ||
       this._provider !== this._fallbackProvider.provider ||
       this._fallbackManuallySelected ||
@@ -1908,6 +1914,7 @@ export class DuskWallet {
     const snapshot = this.state;
     for (const fn of [...this._subs]) {
       if (this._destroyed || this._notifyGen !== gen) return;
+      if (!this._subs.has(fn)) continue;
       try {
         fn(snapshot);
       } catch {

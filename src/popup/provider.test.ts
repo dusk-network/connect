@@ -1922,5 +1922,85 @@ describe("DuskWallet multi-transport providers (extension + web + mobile)", () =
     expect(wRace.providerInfo?.uuid).toBe("mob-race");
     await expect(wRace.connect()).resolves.toHaveLength(1);
     expect(extRace.provider.request).not.toHaveBeenCalledWith(expect.objectContaining({ method: "dusk_requestProfiles" }));
+
+    // 7. Unsubscribed listener removed by an earlier subscriber during _notify() is NOT called.
+    makeStorage();
+    makeBus();
+    const mobSub = makeMobileProvider("mob-unsub");
+    const wSub = createDuskWallet({ waitForProvider: false, providers: [mobSub.detail] });
+    disposers.push(() => wSub.destroy());
+    await wSub.ready();
+    let seenByB = 0;
+    let unsubB!: () => void;
+    wSub.subscribe((st) => {
+      if (st.authorized) unsubB?.();
+    });
+    unsubB = wSub.subscribe((st) => {
+      if (st.authorized) seenByB++;
+    });
+    await wSub.connect();
+    expect(seenByB).toBe(0);
+
+    // 8. Reentrant discoverProviders() from subscriber/disconnect handler AND post-disconnect fallback extension arrival both respect suppression.
+    makeStorage();
+    const busReentDisc = makeBus();
+    const handlersRD = new Map<string, Set<(p: any) => void>>();
+    let authRD = true;
+    const mobRD: DuskProviderDetail = {
+      info: { uuid: "mob-rd", name: "Dusk Mobile", icon: "", rdns: "network.dusk.mobile", transport: "mobile" },
+      provider: {
+        isDusk: true,
+        isConnected: () => true,
+        chainId: "dusk:2",
+        get isAuthorized() { return authRD; },
+        get profiles() { return authRD ? [{ profileId: "m0", account: ACCOUNT }] : []; },
+        request: vi.fn(async ({ method }: { method: string }) =>
+          method === "dusk_profiles" ? (authRD ? [{ profileId: "m0", account: ACCOUNT }] : []) : null
+        ) as any,
+        on(ev, fn) { let s = handlersRD.get(ev); if (!s) handlersRD.set(ev, (s = new Set())); s.add(fn); },
+        once() {},
+        removeListener(ev, fn) { handlersRD.get(ev)?.delete(fn); },
+        off(ev, fn) { handlersRD.get(ev)?.delete(fn); },
+        removeAllListeners() { handlersRD.clear(); },
+      },
+    };
+    const wRD = createDuskWallet({ waitForProvider: false, providers: [mobRD] });
+    disposers.push(() => wRD.destroy());
+    await wRD.ready();
+    busReentDisc.announce(makeExt("ext-rd-auth", { authorized: true }));
+    let kicked = false;
+    wRD.subscribe((st) => {
+      if (!st.authorized && !kicked) {
+        kicked = true;
+        void wRD.discoverProviders({ timeoutMs: 0 });
+      }
+    });
+    authRD = false;
+    for (const fn of handlersRD.get("disconnect") ?? []) fn({ code: 4900, message: "Dropped" });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(wRD.provider).toBeNull();
+    expect(wRD.state.authorized).toBe(false);
+
+    // Post-disconnect late extension arrival on fallbackProvider does NOT promote & auto-connect.
+    makeStorage();
+    const envFbLate = createEnv();
+    const busFbLate = makeBus();
+    const fbLate = createWebPopupProviderDetail({ connectUrl: CONNECT_URL, windowRef: envFbLate.hostWin });
+    const wFbLate = createDuskWallet({ waitForProvider: false, fallbackProvider: fbLate });
+    disposers.push(() => { wFbLate.destroy(); (fbLate.provider as any).destroy(); });
+    await wFbLate.ready();
+    const connP = wFbLate.connect();
+    await finishRpc(envFbLate, envFbLate.popups[0]!, [{ profileId: "p0", account: ACCOUNT }], {
+      authorized: true,
+      chainId: "dusk:2",
+    });
+    await connP;
+    const discP = wFbLate.disconnect();
+    await finishRpc(envFbLate, envFbLate.popups[1]!, true);
+    await discP;
+    busFbLate.announce(makeExt("ext-fb-after-disc", { authorized: true }));
+    await new Promise((r) => setTimeout(r, 15));
+    expect(wFbLate.providerInfo?.rdns).toBe("network.dusk.web-wallet");
+    expect(wFbLate.state.authorized).toBe(false);
   });
 });
