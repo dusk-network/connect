@@ -650,5 +650,54 @@ describe("connect modal", () => {
     await expect(wallet2.refresh()).rejects.toMatchObject({ name: "DuskWalletRequestTimeoutError" });
     expect(wallet2.state.providerId).toBe("ext-refresh-timeout");
     expect(document.querySelector('[data-provider-id="ext-refresh-timeout"]')?.getAttribute("data-selected")).toBe("true");
+    modal2.destroy();
+
+    // Reentrant subscriber switch during late adoption does not leave modal displaying the superseded wallet.
+    const slow3 = {
+      info: { uuid: "slow-reent", name: "Slow Mobile", rdns: "app.slow3", icon: "", transport: "mobile" as const },
+      provider: createMockProvider({
+        authorized: false,
+        accounts: ["dusk1slow"],
+        responses: { dusk_profiles: new Promise(() => {}) },
+      }),
+    };
+    const fast3 = {
+      info: { uuid: "fast-reent", name: "Fast Web", rdns: "app.fast3", icon: "", transport: "web" as const },
+      provider: createMockProvider({ authorized: false, accounts: [] }),
+    };
+    const ext3 = {
+      info: { uuid: "ext-reent", name: "Ext", rdns: "app.ext3", icon: "" },
+      provider: createMockProvider({ authorized: true, accounts: ["dusk1ext"] }),
+    };
+    const wallet3 = createDuskWallet({
+      waitForProvider: false,
+      rememberLastUsedProvider: false,
+      providers: [slow3, fast3],
+      providerReadTimeoutMs: 40,
+    });
+    onTestFinished(() => wallet3.destroy());
+    await wallet3.ready();
+    let redirected: Promise<string> | undefined;
+    wallet3.subscribe((st) => {
+      if (st.providerId === "ext-reent" && !redirected) {
+        redirected = wallet3.selectProvider("slow-reent").then(
+          () => "ok",
+          (e: Error) => e.name
+        );
+      }
+    });
+    const modal3 = createDuskConnectModal(wallet3, { closeOnConnect: false });
+    onTestFinished(() => modal3.destroy());
+    modal3.open();
+    announceDuskProvider(ext3);
+    await new Promise((r) => setTimeout(r, 5));
+    await expect(redirected).resolves.toBe("DuskWalletRequestTimeoutError");
+    expect(wallet3.state.providerId).toBe("slow-reent");
+    expect(document.querySelector('[data-selected="true"]')?.getAttribute("data-provider-id")).toBe("slow-reent");
+    const primary3 = document.querySelector<HTMLButtonElement>("#dwcPrimary")!;
+    expect(primary3.textContent).toBe("Connect wallet");
+    primary3.click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(slow3.provider.request).toHaveBeenCalledWith(expect.objectContaining({ method: "dusk_requestProfiles" }));
   });
 });
