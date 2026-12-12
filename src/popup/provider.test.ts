@@ -1776,14 +1776,30 @@ describe("DuskWallet multi-transport providers (extension + web + mobile)", () =
       disposers.push(() => wWatch.destroy());
       await wWatch.ready();
       expect(wWatch.provider).toBeNull();
-      // Even 150ms later, "connect" event adopts and refreshes fresh unlocked profiles (never wiping with []).
-      await vi.advanceTimersByTimeAsync(150);
+      // Even after the 1.55s backoff finishes, a late "connect" event at 2s still adopts the sole extension.
+      await vi.advanceTimersByTimeAsync(2000);
       watchAuth = true;
       watchProfs = [{ profileId: "p0", account: ACCOUNT }];
       for (const fn of watchHandlers.get("connect") ?? []) fn({ chainId: "dusk:2" });
       await vi.advanceTimersByTimeAsync(0);
       expect(wWatch.providerInfo?.uuid).toBe("ext-watch-connect");
       expect(wWatch.state.profiles).toHaveLength(1);
+
+      // A second extension registering after the 1.55s backoff removes the first extension's "connect" listener.
+      makeStorage();
+      const busWatch2 = makeBus();
+      const extW1 = makeExt("ext-watch-cleanup-1");
+      const onW1 = vi.spyOn(extW1.provider, "on");
+      const offW1 = vi.spyOn(extW1.provider, "off");
+      busWatch2.announce(extW1);
+      const wWatch2 = createDuskWallet({ waitForProvider: false, providers: [makeMobileProvider("mob-watch-2").detail] });
+      disposers.push(() => wWatch2.destroy());
+      await wWatch2.ready();
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(onW1).toHaveBeenCalledWith("connect", expect.any(Function));
+      expect(offW1).not.toHaveBeenCalledWith("connect", expect.any(Function));
+      busWatch2.announce(makeExt("ext-watch-cleanup-2", { name: "Second", rdns: "second.ext" }));
+      expect(offW1).toHaveBeenCalledWith("connect", expect.any(Function));
 
       // Real inpage.js pushes DUSK_PROVIDER_STATE silently (0 "connect" events) even 150ms+ later -> bounded backoff catches it & refreshes fresh profiles.
       makeStorage();
@@ -1967,12 +1983,12 @@ describe("DuskWallet multi-transport providers (extension + web + mobile)", () =
     const wRD = createDuskWallet({ waitForProvider: false, providers: [mobRD] });
     disposers.push(() => wRD.destroy());
     await wRD.ready();
-    busReentDisc.announce(makeExt("ext-rd-auth", { authorized: true }));
     let kicked = false;
     wRD.subscribe((st) => {
       if (!st.authorized && !kicked) {
         kicked = true;
-        void wRD.discoverProviders({ timeoutMs: 0 });
+        // Announce synchronously inside the disconnect notification before _settleIdleAutoSelection runs.
+        busReentDisc.announce(makeExt("ext-rd-auth", { authorized: true }));
       }
     });
     authRD = false;

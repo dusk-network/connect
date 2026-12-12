@@ -601,6 +601,9 @@ export class DuskWallet {
 
   private _registerDiscoveredProvider(detail: DuskProviderDetail, opts: { notify?: boolean } = {}): boolean {
     if (!registerDiscoveredProvider(this._providers, detail)) return false;
+    if (this._reconnectWatchCleanups.size > 0 && this._providers.size - this._configuredIds.size > 1) {
+      this._clearReconnectWatchers();
+    }
     const retained = this._providers.get(detail.info.uuid)!;
     if (retained.provider === this._provider && !this._state.providerInfo) {
       this._patch(
