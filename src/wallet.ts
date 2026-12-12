@@ -57,7 +57,7 @@ import {
 import { normalizeContractId0x } from "./internal/contractId.js";
 import { normalizeBaseUrl, normalizeDuskName, normalizeNodeUrl } from "./internal/normalize.js";
 import { bytesToHex, toBytes } from "./bytes.js";
-import { isWebPopupProvider } from "./popup/provider.js";
+import { isWebPopupProvider, type PrepareFromGestureOptions } from "./popup/provider.js";
 
 /** Provider discovery wait options used by {@link DuskWallet}. */
 export type WaitForProviderOptions = WaitForDuskProvidersOptions;
@@ -71,9 +71,17 @@ export type DuskWalletOptions = {
   providerInfo?: DuskProviderInfo | null;
 
   /**
-   * Optional fallback provider (e.g., from {@link createWebPopupProviderDetail})
-   * activated only when no injected browser-extension providers are discovered.
-   * Never overrides installed extensions or persists into `rememberLastUsedProvider`.
+   * Additional first-class wallet providers (e.g., standalone Dusk Web Wallet from
+   * {@link createWebPopupProviderDetail}, or a mobile relay/QR provider) always registered
+   * alongside discovered browser extensions so users can choose between them.
+   */
+  providers?: readonly DuskProviderDetail[] | null;
+
+  /**
+   * @deprecated Use `providers` to expose non-extension transports (such as Dusk Web Wallet
+   * or mobile wallets) alongside installed extensions. Kept for backwards compatibility:
+   * activates only when neither extensions nor `providers` are present, and never persists
+   * into `rememberLastUsedProvider`.
    */
   fallbackProvider?: DuskProviderDetail | null;
 
@@ -129,6 +137,7 @@ function cloneProviderInfo(info: DuskProviderInfo): DuskProviderInfo {
     name: info.name,
     icon: info.icon,
     rdns: info.rdns,
+    ...(info.transport ? { transport: info.transport } : {}),
   };
 }
 
@@ -156,7 +165,7 @@ function shallowArrayEq(a: readonly unknown[], b: readonly unknown[]) {
 function providerInfoEq(a: DuskProviderInfo | null, b: DuskProviderInfo | null): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
-  return a.uuid === b.uuid && a.name === b.name && a.icon === b.icon && a.rdns === b.rdns;
+  return a.uuid === b.uuid && a.name === b.name && a.icon === b.icon && a.rdns === b.rdns && a.transport === b.transport;
 }
 
 function providerInfoArrayEq(a: readonly DuskProviderInfo[], b: readonly DuskProviderInfo[]): boolean {
@@ -215,6 +224,9 @@ export class DuskWallet {
   private readonly _autoRefresh: boolean;
   private _stopDiscovery: (() => void) | null = null;
   private _explicitProvider = false;
+  private readonly _configuredDetails: DuskProviderDetail[] = [];
+  private readonly _configuredIds = new Set<string>();
+  private _configuredAutoSelected = false;
   private readonly _fallbackProvider: DuskProviderDetail | null = null;
   private _fallbackManuallySelected = false;
   private _interactiveInFlight = 0;
@@ -367,6 +379,16 @@ export class DuskWallet {
     }
     this._autoRefresh = opts.autoRefresh !== false;
     this._explicitProvider = Boolean(opts.provider);
+    if (Array.isArray(opts.providers)) {
+      const seenConfigured = new Set<string>();
+      for (const entry of opts.providers) {
+        if (!isDuskProviderDetail(entry)) continue;
+        const normalized = normalizeDuskProviderDetail(entry);
+        if (seenConfigured.has(normalized.info.uuid)) continue;
+        seenConfigured.add(normalized.info.uuid);
+        this._configuredDetails.push(normalized);
+      }
+    }
     this._fallbackProvider =
       opts.fallbackProvider && isDuskProviderDetail(opts.fallbackProvider)
         ? normalizeDuskProviderDetail(opts.fallbackProvider)
@@ -388,8 +410,10 @@ export class DuskWallet {
     }
 
     this._stopDiscovery = subscribeDuskProviders((detail) => {
+      if (this._configuredDetails.some((c) => c.info.uuid === detail.info.uuid)) return;
       if (!this._registerDiscoveredProvider(detail, { notify: false })) return;
       if (this._maybePromoteFromFallback()) return;
+      if (this._maybeReleaseConfiguredAutoSelection()) return;
       if (this._readySettled && !this._provider && !this._explicitProvider) {
         this._autoSelectDiscoveredProvider({ notify: false });
       }
@@ -405,10 +429,21 @@ export class DuskWallet {
 
         if (this._destroyed) return;
         for (const detail of details) {
+          if (this._configuredDetails.some((c) => c.info.uuid === detail.info.uuid)) continue;
           this._registerDiscoveredProvider(detail, { notify: false });
         }
 
+        for (const detail of this._configuredDetails) {
+          if (this._registerDiscoveredProvider(detail, { notify: false })) {
+            this._configuredIds.add(detail.info.uuid);
+          }
+        }
+
         this._autoSelectDiscoveredProvider({ notify: false });
+
+        if (!this._provider && !this._preferredProviderId && !this._preferredProviderRdns) {
+          await this._maybeReconnectSingleAuthorizedExtension();
+        }
 
         if (!this._provider && this._providers.size === 0 && this._fallbackProvider) {
           this._registerDiscoveredProvider(this._fallbackProvider, { notify: false });
@@ -442,10 +477,24 @@ export class DuskWallet {
     void this._readyPromise.catch(() => {});
   }
 
+  private _transportOrder(detail: DuskProviderDetail): number {
+    const transport = detail.info.transport ?? (this._configuredIds.has(detail.info.uuid) ? "custom" : "extension");
+    switch (transport) {
+      case "extension":
+        return 0;
+      case "web":
+        return 1;
+      case "mobile":
+        return 2;
+      default:
+        return 3;
+    }
+  }
+
   private _availableProviderInfos(): DuskProviderInfo[] {
     return [...this._providers.values()]
-      .map((detail) => cloneProviderInfo(detail.info))
-      .sort((a, b) => a.name.localeCompare(b.name));
+      .sort((a, b) => this._transportOrder(a) - this._transportOrder(b) || a.info.name.localeCompare(b.info.name))
+      .map((detail) => cloneProviderInfo(detail.info));
   }
 
   private _syncAvailableProviders(opts: { notify?: boolean } = {}) {
@@ -620,13 +669,89 @@ export class DuskWallet {
       if (only) {
         const applyOpts: { notify?: boolean; persist?: boolean } = { persist: false };
         if (opts.notify !== undefined) applyOpts.notify = opts.notify;
+        this._configuredAutoSelected = this._configuredIds.has(only.info.uuid);
         this._applySelectedProvider(only, applyOpts);
       }
     }
   }
 
+  /**
+   * When a single discovered browser extension coexists with dApp-configured providers
+   * (e.g., Dusk Web Wallet or a mobile wallet) and no saved preference exists, silently
+   * reconnect that extension if it is already authorized for this origin.
+   */
+  private async _maybeReconnectSingleAuthorizedExtension(): Promise<void> {
+    if (this._destroyed || this._explicitProvider || this._provider || this._configuredIds.size === 0) return;
+    const discovered = [...this._providers.values()].filter((d) => !this._configuredIds.has(d.info.uuid));
+    if (discovered.length !== 1) return;
+    const candidate = discovered[0]!;
+    let authorized = false;
+    const probeTimeoutMs = Math.min(this._providerReadTimeoutMs, 500);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const profiles = await Promise.race([
+        candidate.provider.request<DuskProfile[]>({ method: "dusk_profiles" }),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), probeTimeoutMs);
+        }),
+      ]);
+      authorized = Array.isArray(profiles) && profiles.length > 0;
+    } catch {
+      authorized = false;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (
+      !authorized ||
+      this._destroyed ||
+      this._provider ||
+      this._preferredProviderId ||
+      this._preferredProviderRdns
+    ) {
+      return;
+    }
+    const currentDiscovered = [...this._providers.values()].filter((d) => !this._configuredIds.has(d.info.uuid));
+    if (currentDiscovered.length !== 1 || currentDiscovered[0]?.info.uuid !== candidate.info.uuid) return;
+    this._configuredAutoSelected = false;
+    this._applySelectedProvider(candidate, { notify: false, persist: false });
+  }
+
+  /**
+   * Release an idle, unauthorized auto-selected configured provider once another provider
+   * (e.g., a late-announcing browser extension) joins, so pickers show all choices instead
+   * of keeping the lone-provider auto-selection pinned.
+   */
+  private _maybeReleaseConfiguredAutoSelection(opts: { notify?: boolean } = {}): boolean {
+    if (
+      this._destroyed ||
+      this._explicitProvider ||
+      !this._configuredAutoSelected ||
+      !this._provider ||
+      this._state.authorized ||
+      this._interactiveInFlight > 0 ||
+      (isWebPopupProvider(this._provider) && this._provider.isBusy) ||
+      this._providers.size <= 1
+    ) {
+      return false;
+    }
+    this._configuredAutoSelected = false;
+    this._applySelectedProvider(null, { notify: false, persist: false });
+    const discovered = [...this._providers.values()].filter((d) => !this._configuredIds.has(d.info.uuid));
+    if (
+      !this._preferredProviderId &&
+      !this._preferredProviderRdns &&
+      discovered.length === 1 &&
+      discovered[0]!.provider.isAuthorized === true
+    ) {
+      this._applySelectedProvider(discovered[0]!, { notify: false, persist: false });
+      if (this._autoRefresh) void this.refresh().catch(() => {});
+    }
+    if (opts.notify !== false) this._notify();
+    return true;
+  }
+
   private _getProvider(): DuskProvider | null {
-    if (!this._provider) {
+    if (!this._provider && (this._readySettled || this._configuredDetails.length === 0)) {
       this._autoSelectDiscoveredProvider({ notify: false });
     }
     return this._provider;
@@ -695,7 +820,9 @@ export class DuskWallet {
     } finally {
       if (isInteractive) {
         this._interactiveInFlight = Math.max(0, this._interactiveInFlight - 1);
-        if (failed && this._interactiveInFlight === 0) this._maybePromoteFromFallback();
+        if (failed && this._interactiveInFlight === 0) {
+          if (!this._maybePromoteFromFallback()) this._maybeReleaseConfiguredAutoSelection();
+        }
       }
     }
   }
@@ -717,7 +844,9 @@ export class DuskWallet {
       throw error;
     } finally {
       this._interactiveInFlight = Math.max(0, this._interactiveInFlight - 1);
-      if (failed && this._interactiveInFlight === 0) this._maybePromoteFromFallback();
+      if (failed && this._interactiveInFlight === 0) {
+        if (!this._maybePromoteFromFallback()) this._maybeReleaseConfiguredAutoSelection();
+      }
     }
   }
 
@@ -832,22 +961,72 @@ export class DuskWallet {
     const details = await requestDuskProviders(options);
     if (this._destroyed) throw new DuskWalletProviderChangedError("Dusk wallet has been destroyed");
     for (const detail of details) {
+      if (this._configuredDetails.some((c) => c.info.uuid === detail.info.uuid)) continue;
       this._registerDiscoveredProvider(detail, { notify: false });
     }
-    if (!this._provider && !this._explicitProvider) {
+    if (!this._maybePromoteFromFallback()) {
+      this._maybeReleaseConfiguredAutoSelection({ notify: false });
+    }
+    if ((this._readySettled || this._configuredDetails.length === 0) && !this._provider && !this._explicitProvider) {
       this._autoSelectDiscoveredProvider({ notify: false });
     }
     this._notify();
     return this.providers;
   }
 
-  /** Select one of the discovered providers by id. */
+  /**
+   * Synchronously prepare a gesture-gated provider (such as {@link DuskWebPopupProvider}
+   * or a dApp-configured mobile deep-link provider) inside a user click/tap handler before
+   * calling `selectProvider(providerId)` + `connect()`, preserving browser transient activation.
+   */
+  prepareProviderGesture(providerId?: string | null, options?: PrepareFromGestureOptions): boolean {
+    if (this._destroyed) return false;
+    const id = typeof providerId === "string" ? providerId.trim() : "";
+    let target: DuskProvider | null = null;
+    let isConfigured = false;
+    if (id) {
+      const registered = this._providers.get(id);
+      if (registered) {
+        target = registered.provider;
+        isConfigured = this._configuredIds.has(id);
+      } else {
+        const pending = this._configuredDetails.find((d) => d.info.uuid === id) ?? null;
+        target = pending?.provider ?? null;
+        isConfigured = Boolean(pending);
+      }
+    } else {
+      target = this._provider;
+      isConfigured = Boolean(this._state.providerId && this._configuredIds.has(this._state.providerId));
+    }
+    if (!target) return false;
+    if (isWebPopupProvider(target)) {
+      return target.prepareFromGesture(options);
+    }
+    const gestureTarget = target as DuskProvider & {
+      prepareFromGesture?: (o?: PrepareFromGestureOptions) => boolean;
+    };
+    if (isConfigured && typeof gestureTarget.prepareFromGesture === "function") {
+      return Boolean(gestureTarget.prepareFromGesture(options));
+    }
+    return false;
+  }
+
+  /** Select one of the discovered or configured providers by id. */
   async selectProvider(providerId: string): Promise<DuskWalletState> {
     if (this._destroyed) throw new DuskWalletProviderChangedError("Dusk wallet has been destroyed");
     const id = String(providerId || "").trim();
     if (!id) throw new DuskWalletProviderNotFoundError();
 
     let detail = this._providers.get(id);
+    if (!detail) {
+      const pending = this._configuredDetails.find((d) => d.info.uuid === id);
+      if (pending) {
+        if (this._registerDiscoveredProvider(pending, { notify: false })) {
+          this._configuredIds.add(pending.info.uuid);
+        }
+        detail = this._providers.get(id);
+      }
+    }
     if (!detail) {
       await this.discoverProviders({ timeoutMs: 50 });
       detail = this._providers.get(id);
@@ -856,8 +1035,8 @@ export class DuskWallet {
     if (!detail) throw new DuskWalletProviderNotFoundError(`Unknown Dusk wallet provider: ${id}`);
     const isFallback = this._fallbackProvider !== null && detail.provider === this._fallbackProvider.provider;
     this._fallbackManuallySelected = isFallback;
-    // Never persist the fallback RDNS into rememberLastUsedProvider so installing
-    // an extension later still auto-selects cleanly on the next visit.
+    this._configuredAutoSelected = false;
+    // Never persist the deprecated fallback RDNS; DO persist explicitly chosen first-class providers.
     this._applySelectedProvider(detail, { notify: false, persist: !isFallback });
     const { provider, epoch } = this._captureSelection();
     await this.refresh();
@@ -1039,7 +1218,9 @@ export class DuskWallet {
       this._setDisconnected();
     }
     this._assertCurrentSelection(provider, epoch);
-    if (this._interactiveInFlight === 0) this._maybePromoteFromFallback();
+    if (this._interactiveInFlight === 0) {
+      if (!this._maybePromoteFromFallback()) this._maybeReleaseConfiguredAutoSelection();
+    }
     return Boolean(res);
   }
 

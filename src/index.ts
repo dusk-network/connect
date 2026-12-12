@@ -25,8 +25,8 @@ export * from "./account.js";
 
 export {
   DUSK_REQUEST_PROVIDER_EVENT, DUSK_ANNOUNCE_PROVIDER_EVENT,
-  DUSK_SELECTED_PROVIDER_STORAGE_KEY, DUSK_PROVIDER_INFO_FIELDS,
-  isDuskProvider, isDuskProviderInfo, isDuskProviderDetail,
+  DUSK_SELECTED_PROVIDER_STORAGE_KEY, DUSK_PROVIDER_INFO_FIELDS, DUSK_PROVIDER_TRANSPORTS,
+  isDuskProvider, isDuskProviderInfo, isDuskProviderDetail, isDuskProviderTransport,
   normalizeDuskProviderInfo, normalizeDuskProviderDetail,
   makeDuskAnnounceProviderEvent, makeDuskRequestProviderEvent, announceDuskProvider,
   requestDuskProviders, waitForDuskProviders, subscribeDuskProviders,

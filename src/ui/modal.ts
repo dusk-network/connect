@@ -712,6 +712,14 @@ export function createDuskConnectModal(wallet: DuskWallet, options: DuskConnectM
     $providers.innerHTML = providers
       .map((provider) => {
         const selected = provider.uuid === st.providerId;
+        const transportTag =
+          provider.transport === "web"
+            ? "Web"
+            : provider.transport === "mobile"
+              ? "Mobile"
+              : provider.transport === "custom"
+                ? "Available"
+                : "Installed";
         return `
           <button
             class="dconnect-provider"
@@ -727,7 +735,7 @@ export function createDuskConnectModal(wallet: DuskWallet, options: DuskConnectM
                 <span class="dconnect-provider-rdns">${escapeHtml(provider.rdns)}</span>
               </span>
             </span>
-            <span class="dconnect-provider-tag">${selected ? "Selected" : "Available"}</span>
+            <span class="dconnect-provider-tag">${selected ? "Selected" : transportTag}</span>
           </button>
         `;
       })
@@ -852,6 +860,7 @@ export function createDuskConnectModal(wallet: DuskWallet, options: DuskConnectM
           return;
         }
 
+        wallet.prepareProviderGesture?.(undefined);
         await wallet.connect(options.connectOptions);
       }
     });

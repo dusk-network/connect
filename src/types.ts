@@ -299,6 +299,9 @@ export type DuskRpcRequest = {
   params?: unknown;
 };
 
+/** Transport category of a Dusk wallet provider. */
+export type DuskProviderTransport = "extension" | "web" | "mobile" | "custom";
+
 /** Wallet metadata advertised during provider discovery. */
 export type DuskProviderInfo = {
   /** Provider-instance UUIDv4, stable only for this page/provider lifetime. */
@@ -309,6 +312,8 @@ export type DuskProviderInfo = {
   icon: string;
   /** Stable, self-attested product identifier, e.g. "network.dusk.wallet". */
   rdns: string;
+  /** Optional transport hint for pickers (e.g. "extension", "web", "mobile"). */
+  transport?: DuskProviderTransport;
   /** @deprecated Ignored; first-seen discovery never sets a conflict flag. */
   conflicted?: boolean;
 };

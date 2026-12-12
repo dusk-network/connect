@@ -5,10 +5,13 @@ import {
   createWebPopupProvider,
   createWebPopupProviderDetail,
   isWebPopupProvider,
+  isDuskProviderTransport,
+  DUSK_PROVIDER_TRANSPORTS,
   DuskWalletDisconnectedError,
   DuskWalletOutcomeUnknownError,
   DuskWalletRequestTimeoutError,
   type DuskProviderCapabilities,
+  type DuskProviderTransport,
 } from "@dusk/connect";
 import { parsePopupEnvelope, encodePopupEnvelope } from "@dusk/connect/popup";
 
@@ -52,10 +55,14 @@ advertised.signTypedDataVersions = 1;
 advertised.signTypedDataVersions = ["1"];
 
 const webPopup = createWebPopupProvider({ connectUrl: "https://wallet.dusk.network/connect.html" });
-createDuskWallet({ fallbackProvider: createWebPopupProviderDetail({ connectUrl: "https://wallet.dusk.network/connect.html" }) });
+const webDetail = createWebPopupProviderDetail({ connectUrl: "https://wallet.dusk.network/connect.html" });
+const transport: DuskProviderTransport | undefined = webDetail.info.transport;
+const multiWallet = createDuskWallet({ providers: [webDetail] });
+const prepared: boolean = multiWallet.prepareProviderGesture(webDetail.info.uuid, { keepOpenForFlow: true });
+createDuskWallet({ fallbackProvider: webDetail });
 if (isWebPopupProvider(webPopup)) webPopup.prepareFromGesture({ keepOpenForFlow: true, expected: { chainId: "dusk:1" } });
 const unknownErr: DuskWalletDisconnectedError = new DuskWalletOutcomeUnknownError();
 const parsed = parsePopupEnvelope(
   encodePopupEnvelope({ protocol: "dusk.connect.popup", v: 1, type: "READY", boot: "0123456789abcdef0123456789abcdef" })
 );
-void [unknownErr, parsed.ok ? parsed.msg.type : ""];
+void [unknownErr, parsed.ok ? parsed.msg.type : "", transport, prepared, isDuskProviderTransport("mobile"), DUSK_PROVIDER_TRANSPORTS];

@@ -664,31 +664,37 @@ Example (served from your own site):
 </script>
 ```
 
-## Web Wallet popup transport (`@dusk/connect/popup`)
+## Multi-transport wallets & Web Wallet popup (`@dusk/connect/popup`)
 
-For users without a Dusk browser extension (onboarding, mobile Safari, or
-extension-restricted browsers), `@dusk/connect` provides a cross-origin popup
-`window.postMessage` transport (`dusk.connect.popup` v1):
+Register non-extension wallet transports — such as the standalone Dusk Web Wallet
+(`dusk.connect.popup` v1) or a future mobile relay/QR provider — via
+`DuskWalletOptions.providers` so they coexist alongside installed browser
+extensions in `wallet.providers` (ordered `extension` → `web` → `mobile` → `custom`):
 
 ```ts
-import { createDuskWallet, createWebPopupProviderDetail, isWebPopupProvider } from "@dusk/connect";
+import { createDuskWallet, createWebPopupProviderDetail } from "@dusk/connect";
 
 const wallet = createDuskWallet({
-  fallbackProvider: createWebPopupProviderDetail({
-    connectUrl: "https://wallet.dusk.network/connect.html",
-    onPopupBlocked: ({ open, signal }) => showContinueButtonAndReturnWindow(open, signal),
-  }),
+  providers: [
+    createWebPopupProviderDetail({
+      connectUrl: "https://wallet.dusk.network/connect.html",
+      onPopupBlocked: ({ open, signal }) => showContinueButtonAndReturnWindow(open, signal),
+    }),
+  ],
 });
 
-await wallet.ready(); // 0 popups; uses an installed extension first if present
+await wallet.ready(); // 0 popups; auto-selects when lone provider or returning authorized extension
 
-// Inside a click/tap handler before async pre-flight work or multi-step flows:
-if (isWebPopupProvider(wallet.provider)) {
-  wallet.provider.prepareFromGesture({ keepOpenForFlow: true });
-}
+// Inside a click/tap handler before selectProvider() + connect() or multi-step flows:
+wallet.prepareProviderGesture(chosenProviderId, { keepOpenForFlow: true });
+if (chosenProviderId) await wallet.selectProvider(chosenProviderId);
 await wallet.connect();
 await wallet.sendTransfer({ privacy: "public", to: "...", amount: "1000000000" });
 ```
+
+- **0 extensions (mobile / fresh desktop):** `Dusk Web Wallet` is auto-selected for 1-click connect.
+- **Extension + Web Wallet both available:** an already-authorized returning extension reconnects silently; otherwise `wallet.providers` lists both so the user can choose (and switch freely after disconnect).
+- **Deprecated `fallbackProvider`:** still accepted for backwards compatibility (activates only when neither extensions nor `providers` exist).
 
 ### Host dApp requirements
 

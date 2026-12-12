@@ -494,4 +494,38 @@ describe("connect modal", () => {
     await Promise.resolve();
     expect(navigator.clipboard.writeText).toHaveBeenLastCalledWith(second);
   });
+
+  it("renders transport badges (Installed, Web, Mobile) and prepares gesture before connect", async () => {
+    const prepareProviderGesture = vi.fn(() => true);
+    const connect = vi.fn(async () => []);
+    const wallet = Object.assign(
+      createMockUiWallet({
+        installed: true,
+        authorized: false,
+        accounts: [],
+        providerId: "web-1",
+        availableProviders: [
+          { uuid: "ext-1", name: "Dusk Wallet", rdns: "network.dusk.wallet", icon: "" },
+          { uuid: "web-1", name: "Dusk Web Wallet", rdns: "network.dusk.web-wallet", icon: "", transport: "web" },
+          { uuid: "mob-1", name: "Dusk Mobile", rdns: "network.dusk.mobile", icon: "", transport: "mobile" },
+        ],
+      }),
+      { prepareProviderGesture, connect }
+    );
+    const modal = createDuskConnectModal(wallet as any);
+    onTestFinished(() => modal.destroy());
+    modal.open();
+
+    const tags = [...document.querySelectorAll(".dconnect-provider-tag")].map((el) => el.textContent);
+    expect(tags).toEqual(["Installed", "Selected", "Mobile"]);
+
+    const webRow = document.querySelector<HTMLButtonElement>('[data-provider-id="web-1"]')!;
+    expect(webRow.getAttribute("data-selected")).toBe("true");
+
+    const primary = document.querySelector<HTMLButtonElement>("#dwcPrimary")!;
+    primary.click();
+    await Promise.resolve();
+    expect(prepareProviderGesture).toHaveBeenCalledTimes(1);
+    expect(connect).toHaveBeenCalledTimes(1);
+  });
 });

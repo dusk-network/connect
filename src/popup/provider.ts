@@ -7,6 +7,7 @@
  */
 
 import { bytesToHex, toBytes } from "../bytes.js";
+import { isDuskProviderTransport } from "../discovery.js";
 import { DuskWalletOutcomeUnknownError, ERROR_CODES, rpcError } from "../errors.js";
 import { normalizeContractId0x } from "../internal/contractId.js";
 import type {
@@ -295,11 +296,15 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
           const h = randomHex16();
           return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
         })());
+  const transport = isDuskProviderTransport(options.providerInfo?.transport)
+    ? options.providerInfo.transport
+    : "web";
   const info: DuskProviderInfo = Object.freeze({
     uuid,
     name: options.providerInfo?.name?.trim() || DEFAULT_WEB_WALLET_NAME,
     icon: options.providerInfo?.icon ?? "",
     rdns: (options.providerInfo?.rdns?.trim() || DEFAULT_WEB_WALLET_RDNS).toLowerCase(),
+    transport,
   });
 
   let destroyed = false;

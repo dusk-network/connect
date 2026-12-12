@@ -1,4 +1,4 @@
-import type { DuskProvider, DuskProviderDetail, DuskProviderInfo } from "./types.js";
+import type { DuskProvider, DuskProviderDetail, DuskProviderInfo, DuskProviderTransport } from "./types.js";
 
 /** Window event name dApps dispatch to request Dusk provider announcements. */
 export const DUSK_REQUEST_PROVIDER_EVENT = "dusk:requestProvider";
@@ -11,6 +11,21 @@ export const DUSK_SELECTED_PROVIDER_STORAGE_KEY = "dusk.connect.selectedProvider
 
 /** Provider info fields required by Dusk provider discovery. */
 export const DUSK_PROVIDER_INFO_FIELDS = ["uuid", "name", "icon", "rdns"] as const;
+
+/** Valid transport categories accepted on {@link DuskProviderInfo.transport}. */
+export const DUSK_PROVIDER_TRANSPORTS: readonly DuskProviderTransport[] = Object.freeze([
+  "extension",
+  "web",
+  "mobile",
+  "custom",
+]);
+
+const TRANSPORT_SET: ReadonlySet<string> = new Set(DUSK_PROVIDER_TRANSPORTS);
+
+/** Return true when a value is a recognized {@link DuskProviderTransport}. */
+export function isDuskProviderTransport(value: unknown): value is DuskProviderTransport {
+  return typeof value === "string" && TRANSPORT_SET.has(value);
+}
 
 /** Options for a single provider-discovery request cycle. */
 export type RequestDuskProvidersOptions = {
@@ -36,11 +51,13 @@ function trim(value: unknown): string {
 }
 
 function cloneInfo(info: DuskProviderInfo): DuskProviderInfo {
+  const transport = isDuskProviderTransport(info.transport) ? info.transport : undefined;
   return {
     uuid: info.uuid,
     name: info.name,
     icon: info.icon,
     rdns: info.rdns,
+    ...(transport ? { transport } : {}),
   };
 }
 
@@ -91,11 +108,13 @@ export function isDuskProviderDetail(value: any): value is DuskProviderDetail {
 
 /** Normalize announcement metadata; discard caller-supplied conflict flags. */
 export function normalizeDuskProviderInfo(info: DuskProviderInfo): DuskProviderInfo {
+  const transport = isDuskProviderTransport((info as any).transport) ? (info as any).transport : undefined;
   return {
     uuid: trim(info.uuid),
     name: trim(info.name),
     icon: String(info.icon ?? ""),
     rdns: trim(info.rdns).toLowerCase(),
+    ...(transport ? { transport } : {}),
   };
 }
 
