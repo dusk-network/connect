@@ -46,10 +46,13 @@ describe("errors", () => {
     ).toBe("timeout");
     expect(
       rpcError(ERROR_CODES.USER_REJECTED, "cancelled", { reason: "popup_blocked_cancelled" }).reason
-    ).toBe("user_rejected");
+    ).toBe("popup_blocked_cancelled");
+    expect(
+      rpcError(ERROR_CODES.INTERNAL, "connection lost", { sent: "unknown", hash: "aa".repeat(32) }).reason
+    ).toBe("outcome_unknown");
   });
 
-  it("isDuskError walks cause chains up to 4 hops and guards cycles", () => {
+  it("isDuskError is a strict guard while toDuskError unwraps cause chains up to 4 hops and guards cycles", () => {
     const root = new DuskError("outcome_unknown", "Uncertain", { code: 4900 });
     const w1 = new Error("wrap1", { cause: root });
     const w2 = new Error("wrap2", { cause: w1 });
@@ -58,13 +61,28 @@ describe("errors", () => {
     const w5 = new Error("wrap5", { cause: w4 });
 
     expect(isDuskError(root, "outcome_unknown")).toBe(true);
-    expect(isDuskError(w4, "outcome_unknown")).toBe(true);
-    expect(isDuskError(w4, "timeout")).toBe(false);
-    expect(isDuskError(w5, "outcome_unknown")).toBe(false);
+    expect(isDuskError(root, "timeout")).toBe(false);
+    // Strict guard never lies about non-DuskError wrappers:
+    expect(isDuskError(w1)).toBe(false);
+    expect(isDuskError(w4, "outcome_unknown")).toBe(false);
+
+    // toDuskError unwraps nested DuskError up to 4 hops and stops beyond 4 hops:
+    expect(toDuskError(w4)).toBe(root);
+    expect(toDuskError(w5)).not.toBe(root);
+    expect(toDuskError(w5).reason).toBe("internal");
+
+    // toDuskError inherits inner wire code/data when outer wrapper has none:
+    const wireWrapped = new Error("transport", {
+      cause: { code: -32603, data: { sent: "unknown", hash: "bb".repeat(32) } },
+    });
+    const norm = toDuskError(wireWrapped);
+    expect(norm.reason).toBe("outcome_unknown");
+    expect((norm.data as { hash?: string })?.hash).toBe("bb".repeat(32));
 
     const cyclic: Record<string, unknown> = {};
     cyclic.cause = cyclic;
     expect(isDuskError(cyclic)).toBe(false);
+    expect(toDuskError(cyclic).reason).toBe("internal");
   });
 
   it("toDuskError normalizes plain objects and preserves cause", () => {
@@ -187,6 +205,16 @@ describe("values & codecs", () => {
         to: "addr",
         amount: "1",
       })
+    ).toThrow(DuskError);
+
+    expect(() =>
+      normalizeTransactionParams({
+        kind: "contract_call",
+        privacy: "public",
+        contractId: "AB".repeat(32),
+        fnName: "transfer",
+        memo: "not-allowed",
+      } as never)
     ).toThrow(DuskError);
   });
 });

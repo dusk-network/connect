@@ -7,15 +7,16 @@ import {
   createWebPopupProvider,
   createWebPopupProviderDetail,
   isWebPopupProvider,
-  isDuskProviderTransport,
-  DUSK_PROVIDER_TRANSPORTS,
   DuskError,
   isDuskError,
   toDuskError,
   type DuskProviderCapabilities,
   type DuskProviderTransport,
   type DuskSession,
+  type DuskSubmissionState,
+  type DuskWebPopupProviderDetail,
   type ExpectedContext,
+  type PopupBlockedContext,
   type SignAuthResult,
   type SignMessageResult,
   type SignTypedDataResult,
@@ -33,16 +34,29 @@ createDuskApp({ nodeUrl: 42 });
 // @ts-expect-error providerReadTimeoutMs must be a number.
 createDuskWallet({ providerReadTimeoutMs: "20s" });
 
-const webPopup = createWebPopupProvider({ connectUrl: "https://wallet.dusk.network/connect.html" });
-const webDetail = createWebPopupProviderDetail({ connectUrl: "https://wallet.dusk.network/connect.html" });
+const onPopupBlocked = (ctx: PopupBlockedContext): void => {
+  const opened: boolean = ctx.retry();
+  if (!opened) ctx.cancel();
+};
+const webPopup = createWebPopupProvider({
+  connectUrl: "https://wallet.dusk.network/connect.html",
+  onPopupBlocked,
+});
+const webDetail: DuskWebPopupProviderDetail = createWebPopupProviderDetail({
+  connectUrl: "https://wallet.dusk.network/connect.html",
+});
+webDetail.provider.closePreparedPopup();
 const transport: DuskProviderTransport = webDetail.info.transport;
 const wallet = createDuskWallet({
   providers: [webDetail],
   nodeUrl: "https://testnet.nodes.dusk.network",
 });
 const prepared: boolean = wallet.prepareProviderGesture(webDetail.info.uuid, { keepOpenForFlow: true });
+wallet.closePreparedPopup(webDetail.info.uuid);
 if (isWebPopupProvider(webPopup)) {
-  webPopup.prepareFromGesture({ keepOpenForFlow: true, expected: { chainId: "dusk:1" } });
+  webPopup.prepareFromGesture({ keepOpenForFlow: true });
+  // @ts-expect-error expected is pinned on requests, not on prepareFromGesture.
+  webPopup.prepareFromGesture({ expected: { chainId: "dusk:1" } });
 }
 
 const session: DuskSession = wallet.state.session;
@@ -52,8 +66,10 @@ if (session.status === "connected") {
 }
 
 const expected: ExpectedContext = { chainId: "dusk:2", account: "acct0" };
-const err = new DuskError("outcome_unknown", "Uncertain");
+const err = new DuskError("outcome_unknown", "Uncertain", { submission: "unknown" });
+const submission: DuskSubmissionState | undefined = err.submission;
 const isUnknown: boolean = isDuskError(err, "outcome_unknown");
+const isCancelledBlocked: boolean = isDuskError(err, "popup_blocked_cancelled");
 const normalized = toDuskError(err);
 
 const node = createDuskNodeClient({ baseUrl: "https://testnet.nodes.dusk.network" });
@@ -64,6 +80,10 @@ const contract = createDuskContract({
   node,
   wallet,
 });
+// @ts-expect-error defaultWrite does not accept autoConnect.
+createDuskContract({ contractId: "0x" + "ab".repeat(32), driverUrl: "https://example.com/d.wasm", defaultWrite: { autoConnect: true } });
+// @ts-expect-error contract_call does not accept memo.
+void wallet.sendTransaction({ kind: "contract_call", privacy: "public", contractId: "0x" + "ab".repeat(32), fnName: "x", memo: "nope" });
 const caps: DuskProviderCapabilities = await wallet.getCapabilities();
 const kit = createDuskConnectKit({ wallet: { providers: [webDetail] } });
 const defined: boolean = defineDuskConnectButton();
@@ -105,7 +125,9 @@ void [
   transport,
   prepared,
   expected,
+  submission,
   isUnknown,
+  isCancelledBlocked,
   normalized,
   receiptPromise,
   contract,
@@ -113,6 +135,4 @@ void [
   kit,
   defined,
   parsed,
-  isDuskProviderTransport("mobile"),
-  DUSK_PROVIDER_TRANSPORTS,
 ];

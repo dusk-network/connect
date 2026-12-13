@@ -68,7 +68,10 @@ export function isDuskProviderInfo(value: unknown): value is Omit<DuskProviderIn
 }
 
 /** Return true when `value` pairs valid metadata with a {@link DuskProvider}. */
-export function isDuskProviderDetail(value: unknown): value is DuskProviderDetail {
+export function isDuskProviderDetail(value: unknown): value is {
+  info: Omit<DuskProviderInfo, "transport"> & { transport?: DuskProviderTransport };
+  provider: DuskProvider;
+} {
   if (!value || typeof value !== "object") return false;
   const d = value as Record<string, unknown>;
   return isDuskProviderInfo(d.info) && isDuskProvider(d.provider);
@@ -107,7 +110,10 @@ export function normalizeDuskProviderDetail(
  * Untrusted window announcements always receive `transport: "extension"`.
  * Extensions cannot spoof `"web"`, `"mobile"`, or `"custom"` transports.
  */
-function sanitizeAnnouncedDetail(detail: DuskProviderDetail): DuskProviderDetail {
+function sanitizeAnnouncedDetail(detail: {
+  info: Omit<DuskProviderInfo, "transport"> & { transport?: DuskProviderTransport };
+  provider: DuskProvider;
+}): DuskProviderDetail {
   return Object.freeze({
     info: Object.freeze({
       uuid: trim(detail.info.uuid),

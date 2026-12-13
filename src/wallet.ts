@@ -3,7 +3,7 @@ import {
   isDuskProvider,
   subscribeDuskProviders,
 } from "./discovery.js";
-import { DuskError, ERROR_CODES, isDuskError, toDuskError } from "./errors.js";
+import { DuskError, ERROR_CODES, toDuskError } from "./errors.js";
 import { createDuskNodeClient } from "./node.js";
 import { isWebPopupProvider, type PrepareFromGestureOptions } from "./popup/provider.js";
 import {
@@ -31,7 +31,6 @@ import type {
   GasPriceStats,
   OpenPaymentLinkParams,
   PublicBalanceResult,
-  RequestShieldedAddressParams,
   SendTransactionParams,
   ShieldedAddressResult,
   SignAuthParams,
@@ -53,6 +52,7 @@ import {
   normalizeNodeUrl,
   normalizeProfiles,
   normalizeTransactionParams,
+  normalizeTxHash,
   normalizeU64String,
   toBytes,
 } from "./values.js";
@@ -81,6 +81,12 @@ export type DuskWalletOptions = {
 
 const DISCONNECTED_SESSION: DuskSession = Object.freeze({ status: "disconnected" });
 const DEFAULT_READ_TIMEOUT_MS = 10_000;
+const PINNABLE_RPC_METHODS = new Set([
+  "dusk_sendTransaction",
+  "dusk_signMessage",
+  "dusk_signTypedData",
+  "dusk_signAuth",
+]);
 
 function freezeCapabilities(raw: unknown): DuskProviderCapabilities | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -446,6 +452,18 @@ export class DuskWallet {
     return target.provider.prepareFromGesture(opts);
   }
 
+  /**
+   * Idempotently close an idle web-wallet popup opened by {@link prepareProviderGesture}
+   * or `keepOpenForFlow` when preflight aborts before submitting. Never disturbs an active request.
+   */
+  closePreparedPopup(providerId?: string): void {
+    if (this._destroyed) return;
+    const target = providerId ? this._registry.get(providerId) : this._selected;
+    if (target && isWebPopupProvider(target.provider)) {
+      target.provider.closePreparedPopup();
+    }
+  }
+
   /** Refresh capabilities and session state from the selected provider. Coalesces concurrent calls. */
   async refresh(): Promise<DuskWalletState> {
     if (this._destroyed || !this._selected) return this._snapshot;
@@ -532,18 +550,14 @@ export class DuskWallet {
    * in the same synchronous user gesture without disturbing an already-connected wallet on cancel).
    */
   async connect(options: ConnectOptions = {}): Promise<readonly DuskProfile[]> {
-    const requested = options.providerId ? this._registry.get(options.providerId) : null;
-    if (options.providerId && !requested) {
-      throw new DuskError("not_installed", `Wallet provider not found: ${options.providerId}`);
-    }
-    const entry = requested ?? this._requireProvider();
+    const entry = this._resolveProvider(options.providerId);
     const isProvisional = this._selected?.info.uuid !== entry.info.uuid;
 
     // Must remain synchronous before any `await` to preserve transient popup user activation.
-    if (isWebPopupProvider(entry.provider)) {
-      entry.provider.prepareFromGesture(
-        options.keepOpenForFlow !== undefined ? { keepOpenForFlow: options.keepOpenForFlow } : {}
-      );
+    // Only invoke prepareFromGesture here when keepOpenForFlow is explicitly specified; otherwise
+    // `entry.provider.request()` opens the popup synchronously in this exact tick (single window.open).
+    if (isWebPopupProvider(entry.provider) && options.keepOpenForFlow !== undefined) {
+      entry.provider.prepareFromGesture({ keepOpenForFlow: options.keepOpenForFlow });
     }
 
     const gen = this._gen;
@@ -714,69 +728,11 @@ export class DuskWallet {
     }
   }
 
-  /** Fetch current authorized profiles without clobbering fresher push events. */
-  async getProfiles(): Promise<readonly DuskProfile[]> {
+  /** Request explicit disclosure of the connected profile's shielded receive address. */
+  async requestShieldedAddress(): Promise<ShieldedAddressResult> {
     const entry = this._requireProvider();
     const gen = this._gen;
-    const profilesRev = this._profilesRev;
-    let raw: unknown;
-    try {
-      raw = await withReadTimeout(
-        entry.provider.request({ method: "dusk_profiles" }),
-        "dusk_profiles",
-        this._readTimeoutMs
-      );
-    } catch (err) {
-      throw toDuskError(err);
-    }
-
-    if (this._destroyed || this._gen !== gen) {
-      throw new DuskError("provider_changed", "Wallet provider changed while reading profiles");
-    }
-    // If a live event updated profiles while this RPC was in flight, keep the fresher state.
-    if (this._profilesRev !== profilesRev) {
-      return this._session.status === "connected" ? this._session.profiles : Object.freeze([]);
-    }
-
-    const profiles = normalizeProfiles(raw);
-    const network = this._resolveProviderNetwork(entry.provider);
-    if (profiles.length > 0) {
-      this._session = makeConnectedSession(profiles, network);
-    } else if (entry.provider.isAuthorized === true) {
-      this._session = Object.freeze({ status: "locked", network });
-    } else if (entry.provider.isAuthorized === false) {
-      this._session = DISCONNECTED_SESSION;
-    }
-    this._notify();
-    return profiles;
-  }
-
-  /** Request explicit disclosure of the connected profile's shielded receive address. */
-  async requestShieldedAddress(
-    params: RequestShieldedAddressParams = {}
-  ): Promise<ShieldedAddressResult> {
-    const requested = params.providerId ? this._registry.get(params.providerId) : null;
-    if (params.providerId && !requested) {
-      throw new DuskError("not_installed", `Wallet provider not found: ${params.providerId}`);
-    }
-    const entry = requested ?? this._requireProvider();
-    const isProvisional = this._selected?.info.uuid !== entry.info.uuid;
-
-    if (isWebPopupProvider(entry.provider)) {
-      entry.provider.prepareFromGesture(
-        params.keepOpenForFlow !== undefined ? { keepOpenForFlow: params.keepOpenForFlow } : {}
-      );
-    }
-    const gen = this._gen;
     const disconnectBefore = this._disconnectSeq;
-    let provisionalDisconnected = false;
-    const onProvisionalDisconnect = () => {
-      provisionalDisconnected = true;
-    };
-    if (isProvisional) {
-      entry.provider.on("disconnect", onProvisionalDisconnect);
-    }
-
     const wasAuthorized = entry.provider.isAuthorized === true;
     this._connectingCount++;
     let counted = true;
@@ -792,18 +748,13 @@ export class DuskWallet {
       if (!this._destroyed && this._gen === gen) this._reconcileSelection();
       throw toDuskError(err);
     } finally {
-      if (isProvisional) entry.provider.off("disconnect", onProvisionalDisconnect);
       releaseConnecting();
     }
     if (this._destroyed || this._gen !== gen) {
       throw new DuskError("provider_changed", "Wallet provider changed during shielded address request");
     }
     const isAuthorizedNow: boolean | undefined = entry.provider.isAuthorized;
-    if (
-      (!isProvisional && this._disconnectSeq !== disconnectBefore) ||
-      provisionalDisconnected ||
-      (wasAuthorized && isAuthorizedNow === false)
-    ) {
+    if (this._disconnectSeq !== disconnectBefore || (wasAuthorized && isAuthorizedNow === false)) {
       if (!this._destroyed && this._gen === gen) this._reconcileSelection();
       throw new DuskError("session_changed", "Wallet disconnected during shielded address request", {
         code: ERROR_CODES.DISCONNECTED,
@@ -821,10 +772,6 @@ export class DuskWallet {
     if (!address) {
       if (!this._destroyed && this._gen === gen) this._reconcileSelection();
       throw new DuskError("internal", "Wallet returned an invalid shielded address response");
-    }
-
-    if (isProvisional) {
-      this._bindProvider(entry, { skipAutoRefresh: true, silent: true });
     }
 
     const propProfiles =
@@ -896,8 +843,33 @@ export class DuskWallet {
     }
   }
 
-  /** Request the wallet to switch to a target chainId or custom nodeUrl. */
-  async switchNetwork(target: SwitchChainParams): Promise<DuskNetwork | null> {
+  /**
+   * Ensure the wallet is on `target`, switching if needed and verifying the final active chain.
+   * Throws `DuskError("network_changed")` if the wallet did not confirm the requested target.
+   */
+  async ensureChain(target: SwitchChainParams): Promise<DuskNetwork> {
+    this._requireProvider();
+    const params = this._normalizeSwitchTarget(target);
+    const matches = (net: DuskNetwork | null): net is DuskNetwork => {
+      if (!net) return false;
+      if (params.chainId) return net.chainId === params.chainId;
+      return Boolean(params.nodeUrl && net.nodeUrl === params.nodeUrl);
+    };
+
+    const current = this._currentNetwork();
+    if (matches(current)) return current;
+
+    const switched = await this._switchNetwork(target);
+    if (!matches(switched)) {
+      throw new DuskError(
+        "network_changed",
+        `Wallet did not switch to requested network (${params.chainId ?? params.nodeUrl})`
+      );
+    }
+    return switched;
+  }
+
+  private async _switchNetwork(target: SwitchChainParams): Promise<DuskNetwork | null> {
     const entry = this._requireProvider();
     const params = this._normalizeSwitchTarget(target);
     const gen = this._gen;
@@ -997,31 +969,6 @@ export class DuskWallet {
   }
 
   /**
-   * Ensure the wallet is on `target`, switching if needed and verifying the final active chain.
-   * Throws `DuskError("network_changed")` if the wallet did not confirm the requested target.
-   */
-  async ensureChain(target: SwitchChainParams): Promise<DuskNetwork> {
-    const params = this._normalizeSwitchTarget(target);
-    const matches = (net: DuskNetwork | null): net is DuskNetwork => {
-      if (!net) return false;
-      if (params.chainId) return net.chainId === params.chainId;
-      return Boolean(params.nodeUrl && net.nodeUrl === params.nodeUrl);
-    };
-
-    const current = this._currentNetwork();
-    if (matches(current)) return current;
-
-    const switched = await this.switchNetwork(target);
-    if (!matches(switched)) {
-      throw new DuskError(
-        "network_changed",
-        `Wallet did not switch to requested network (${params.chainId ?? params.nodeUrl})`
-      );
-    }
-    return switched;
-  }
-
-  /**
    * Read the connected account's public balance in Lux.
    * Falls back to querying the Dusk node directly if the transport does not support `dusk_getPublicBalance`.
    */
@@ -1080,7 +1027,7 @@ export class DuskWallet {
     if (providerSupports) {
       try {
         const res = await withReadTimeout(
-          entry.provider.request<GasPriceStats>({
+          entry.provider.request<Record<string, unknown>>({
             method: "dusk_estimateGas",
             ...(params ? { params } : {}),
           }),
@@ -1090,7 +1037,18 @@ export class DuskWallet {
         if (!res || typeof res !== "object") {
           throw new DuskError("internal", "Wallet returned an invalid gas price estimate");
         }
-        return Object.freeze({ ...res });
+        try {
+          return Object.freeze({
+            average: normalizeU64String(res.average, "gasPrice.average"),
+            max: normalizeU64String(res.max, "gasPrice.max"),
+            median: normalizeU64String(res.median, "gasPrice.median"),
+            min: normalizeU64String(res.min, "gasPrice.min"),
+          });
+        } catch (parseErr) {
+          throw new DuskError("internal", "Wallet returned an invalid gas price estimate", {
+            cause: parseErr,
+          });
+        }
       } catch (err) {
         const dErr = toDuskError(err);
         if (dErr.reason !== "unsupported") throw dErr;
@@ -1100,51 +1058,37 @@ export class DuskWallet {
     return this._nodeGasPrice(params);
   }
 
-  /** Submit a transfer or contract call through the wallet with optional `expected` context pinning. */
+  /** Submit a transfer or contract call through the wallet with automatic + optional explicit `expected` pinning. */
   async sendTransaction(params: SendTransactionParams): Promise<TxResult> {
-    const expected = normalizeExpectedContext(params.expected);
-    const wireParams = normalizeTransactionParams(params);
-    const res = await this._sendPinned<Record<string, unknown>>(
-      "dusk_sendTransaction",
-      wireParams,
-      expected
-    );
-    const hash = typeof res?.hash === "string" ? res.hash : "";
-    if (!hash) throw new DuskError("internal", "Wallet returned an invalid transaction result");
-    const nonce = res?.nonce !== undefined ? String(res.nonce) : undefined;
-    const nullifiers = Array.isArray(res?.nullifiers)
-      ? Object.freeze(res.nullifiers.map(String))
-      : undefined;
-    return Object.freeze({
-      hash,
-      ...(nonce !== undefined ? { nonce } : {}),
-      ...(nullifiers ? { nullifiers } : {}),
-    });
+    let wireParams: Record<string, unknown>;
+    try {
+      wireParams = normalizeTransactionParams(params);
+    } catch (err) {
+      throw this._classifySendError(err, false);
+    }
+    return this._dispatchSendTransaction(wireParams, params.expected);
   }
 
-  /** Sign an arbitrary message with optional `expected` context pinning. */
+  /** Sign an arbitrary message with automatic + optional explicit `expected` context pinning. */
   async signMessage(params: SignMessageParams): Promise<SignMessageResult> {
-    const expected = normalizeExpectedContext(params.expected);
     const messageHex =
       typeof params.message === "string" ? params.message : `0x${bytesToHex(toBytes(params.message))}`;
     const wireParams = {
       message: messageHex,
       ...(params.domain !== undefined ? { domain: params.domain } : {}),
     };
-    return this._sendPinned<SignMessageResult>("dusk_signMessage", wireParams, expected);
+    return this._sendPinned<SignMessageResult>("dusk_signMessage", wireParams, params.expected);
   }
 
-  /** Sign EIP-712-style Dusk Typed Data v1 with optional `expected` context pinning. */
+  /** Sign EIP-712-style Dusk Typed Data v1 with automatic + optional explicit `expected` context pinning. */
   async signTypedData(params: SignTypedDataParams): Promise<SignTypedDataResult> {
-    const expected = normalizeExpectedContext(params.expected);
-    const { expected: _drop, ...wireParams } = params;
+    const { expected, ...wireParams } = params;
     return this._sendPinned<SignTypedDataResult>("dusk_signTypedData", wireParams, expected);
   }
 
-  /** Sign an authentication challenge with optional `expected` context pinning. */
+  /** Sign an authentication challenge with automatic + optional explicit `expected` context pinning. */
   async signAuth(params: SignAuthParams): Promise<SignAuthResult> {
-    const expected = normalizeExpectedContext(params.expected);
-    const { expected: _drop, ...wireParams } = params;
+    const { expected, ...wireParams } = params;
     return this._sendPinned<SignAuthResult>("dusk_signAuth", wireParams, expected);
   }
 
@@ -1222,6 +1166,12 @@ export class DuskWallet {
           : undefined;
       return (await this.estimateGas(p)) as T;
     }
+    if (cleanMethod === "dusk_sendTransaction") {
+      return (await this._dispatchSendTransaction(params, expected)) as T;
+    }
+    if (PINNABLE_RPC_METHODS.has(cleanMethod)) {
+      return await this._sendPinned<T>(cleanMethod, params, expected);
+    }
 
     const entry = this._requireProvider();
     const pinned = normalizeExpectedContext(expected);
@@ -1237,7 +1187,10 @@ export class DuskWallet {
     }
   }
 
-  /** Release all listeners and subscriptions cleanly. */
+  /**
+   * Release all listeners, subscriptions, and any configured web-wallet popup providers
+   * supplied via `options.providers`.
+   */
   destroy(): void {
     if (this._destroyed) return;
     this._destroyed = true;
@@ -1249,6 +1202,13 @@ export class DuskWallet {
     this._unsubProvider?.();
     this._unsubProvider = null;
     this._subs.clear();
+    if (!this._fixedProvider) {
+      for (const entry of this._registry.entries()) {
+        if (entry.source === "configured" && isWebPopupProvider(entry.provider)) {
+          entry.provider.destroy();
+        }
+      }
+    }
   }
 
   private _ensureDiscoverySubscribed(requestOnStart: boolean): void {
@@ -1268,11 +1228,18 @@ export class DuskWallet {
   // Internals
   // ------------------------------
 
-  private _requireProvider(): RegisteredProvider {
+  private _resolveProvider(providerId?: string): RegisteredProvider {
     if (this._destroyed) {
       throw new DuskError("disconnected", "DuskWallet has been destroyed", {
         code: ERROR_CODES.DISCONNECTED,
       });
+    }
+    if (providerId) {
+      const found = this._registry.get(providerId);
+      if (!found) {
+        throw new DuskError("not_installed", `Wallet provider not found: ${providerId}`);
+      }
+      return found;
     }
     if (!this._selected) {
       throw new DuskError(
@@ -1283,6 +1250,10 @@ export class DuskWallet {
       );
     }
     return this._selected;
+  }
+
+  private _requireProvider(): RegisteredProvider {
+    return this._resolveProvider();
   }
 
   private _currentNetwork(): DuskNetwork | null {
@@ -1404,22 +1375,156 @@ export class DuskWallet {
     }
   }
 
+  private _resolvePinnedExpected(explicit?: ExpectedContext): ExpectedContext | undefined {
+    const normalized = normalizeExpectedContext(explicit);
+    if (this._session.status !== "connected") return normalized;
+    return Object.freeze({
+      ...(this._session.network ? { chainId: this._session.network.chainId } : {}),
+      account: this._session.profile.account,
+      ...(normalized ?? {}),
+    });
+  }
+
+  private _classifySendError(err: unknown, dispatched: boolean): DuskError {
+    const dErr = toDuskError(err);
+    const data =
+      dErr.data && typeof dErr.data === "object" && !Array.isArray(dErr.data)
+        ? (dErr.data as Record<string, unknown>)
+        : null;
+    const hash = typeof data?.hash === "string" && data.hash.trim() ? data.hash.trim() : undefined;
+
+    if (!dispatched) {
+      return dErr.submission === "not_sent"
+        ? dErr
+        : new DuskError(dErr.reason, dErr.message, {
+            ...(dErr.code !== undefined ? { code: dErr.code } : {}),
+            ...(dErr.data !== undefined ? { data: dErr.data } : {}),
+            submission: "not_sent",
+            cause: dErr,
+          });
+    }
+
+    const definitelyUnknown = dErr.reason === "outcome_unknown" || data?.sent === "unknown";
+    const provenNotSent =
+      !definitelyUnknown &&
+      (data?.sent === false ||
+        dErr.submission === "not_sent" ||
+        dErr.reason === "user_rejected" ||
+        dErr.reason === "unauthorized" ||
+        dErr.reason === "unsupported" ||
+        dErr.reason === "invalid_params" ||
+        dErr.reason === "request_pending" ||
+        dErr.reason === "context_changed" ||
+        dErr.reason === "popup_blocked" ||
+        dErr.reason === "popup_blocked_cancelled" ||
+        dErr.reason === "not_installed" ||
+        dErr.code === ERROR_CODES.USER_REJECTED ||
+        dErr.code === ERROR_CODES.UNAUTHORIZED ||
+        dErr.code === ERROR_CODES.UNSUPPORTED ||
+        dErr.code === ERROR_CODES.METHOD_NOT_FOUND ||
+        dErr.code === ERROR_CODES.INVALID_PARAMS ||
+        dErr.code === ERROR_CODES.REQUEST_PENDING);
+
+    if (provenNotSent) {
+      return dErr.submission === "not_sent"
+        ? dErr
+        : new DuskError(dErr.reason, dErr.message, {
+            ...(dErr.code !== undefined ? { code: dErr.code } : {}),
+            ...(dErr.data !== undefined ? { data: dErr.data } : {}),
+            submission: "not_sent",
+            cause: dErr,
+          });
+    }
+
+    const mergedData: Record<string, unknown> = {
+      ...(data ?? {}),
+      reason: "outcome_unknown",
+      sent: "unknown",
+      ...(hash ? { hash } : {}),
+    };
+    const message =
+      dErr.reason === "outcome_unknown"
+        ? dErr.message
+        : "Could not confirm whether this transaction was sent. Check your wallet activity before trying again.";
+    return new DuskError("outcome_unknown", message, {
+      code: ERROR_CODES.DISCONNECTED,
+      data: mergedData,
+      submission: "unknown",
+      cause: dErr,
+    });
+  }
+
+  private async _dispatchSendTransaction(
+    wireParams: unknown,
+    explicitExpected?: ExpectedContext
+  ): Promise<TxResult> {
+    let entry: RegisteredProvider;
+    let pinned: ExpectedContext | undefined;
+    try {
+      entry = this._requireProvider();
+      pinned = this._resolvePinnedExpected(explicitExpected);
+      if (pinned) this._assertExpectedLocally(pinned);
+    } catch (err) {
+      throw this._classifySendError(err, false);
+    }
+
+    let res: Record<string, unknown>;
+    try {
+      // Never discard a completed transaction hash if selection changes after dispatch.
+      res = await entry.provider.request<Record<string, unknown>>({
+        method: "dusk_sendTransaction",
+        params: wireParams,
+        ...(pinned ? { expected: pinned } : {}),
+      });
+    } catch (err) {
+      throw this._classifySendError(err, true);
+    }
+
+    let hash: string;
+    try {
+      if (typeof res?.hash !== "string" || !res.hash.trim()) {
+        throw new TypeError("Missing transaction hash");
+      }
+      hash = normalizeTxHash(res.hash);
+    } catch (parseErr) {
+      throw new DuskError(
+        "outcome_unknown",
+        "Wallet returned an invalid transaction result. Check your wallet activity before trying again.",
+        {
+          code: ERROR_CODES.DISCONNECTED,
+          data: { reason: "outcome_unknown", sent: "unknown" },
+          submission: "unknown",
+          cause: parseErr,
+        }
+      );
+    }
+    const nonce = res?.nonce !== undefined && res?.nonce !== null ? String(res.nonce) : undefined;
+    const nullifiers = Array.isArray(res?.nullifiers)
+      ? Object.freeze(res.nullifiers.map(String))
+      : undefined;
+    return Object.freeze({
+      hash,
+      ...(nonce !== undefined ? { nonce } : {}),
+      ...(nullifiers ? { nullifiers } : {}),
+    });
+  }
+
   private async _sendPinned<T>(
     method: string,
     params: unknown,
-    expected?: ExpectedContext
+    explicitExpected?: ExpectedContext
   ): Promise<T> {
     const entry = this._requireProvider();
-    if (expected) this._assertExpectedLocally(expected);
+    const pinned = this._resolvePinnedExpected(explicitExpected);
+    if (pinned) this._assertExpectedLocally(pinned);
     try {
-      // Never discard a completed transaction hash or signature if selection changed after dispatch.
+      // Never discard a completed signature if selection changes after dispatch.
       return await entry.provider.request<T>({
         method,
-        params,
-        ...(expected ? { expected } : {}),
+        ...(params !== undefined ? { params } : {}),
+        ...(pinned ? { expected: pinned } : {}),
       });
     } catch (err) {
-      if (isDuskError(err)) throw err;
       throw toDuskError(err);
     }
   }
@@ -1463,7 +1568,11 @@ export class DuskWallet {
       baseUrl: url,
       ...(this._fetch ? { fetch: this._fetch } : {}),
     });
-    return client.getPublicBalance(targetAccount);
+    try {
+      return await client.getPublicBalance(targetAccount);
+    } catch (err) {
+      throw toDuskError(err);
+    }
   }
 
   private async _nodeGasPrice(params?: { maxTransactions?: number }): Promise<GasPriceStats> {
@@ -1472,7 +1581,11 @@ export class DuskWallet {
       baseUrl: url,
       ...(this._fetch ? { fetch: this._fetch } : {}),
     });
-    return client.getGasPrice(params);
+    try {
+      return await client.getGasPrice(params);
+    } catch (err) {
+      throw toDuskError(err);
+    }
   }
 
   private _reconcileSelection(): void {

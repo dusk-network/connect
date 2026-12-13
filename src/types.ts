@@ -151,13 +151,6 @@ export type ConnectOptions = {
   keepOpenForFlow?: boolean;
 };
 
-/** Options for {@link DuskWallet.requestShieldedAddress}. */
-export type RequestShieldedAddressParams = {
-  /** Select this provider UUID first if provided. */
-  providerId?: string;
-  keepOpenForFlow?: boolean;
-};
-
 /** Response returned by `dusk_requestShieldedAddress`. */
 export type ShieldedAddressResult = Readonly<{
   address: Address;
@@ -166,7 +159,7 @@ export type ShieldedAddressResult = Readonly<{
   chainId?: ChainId;
 }>;
 
-/** Network switch target for {@link DuskWallet.switchNetwork} and {@link DuskWallet.ensureChain}. */
+/** Network switch target for {@link DuskWallet.ensureChain}. */
 export type SwitchChainParams =
   | { chainId: ChainId; nodeUrl?: never }
   | { nodeUrl: string; chainId?: never };
@@ -218,7 +211,6 @@ export type SendTransactionParams =
       fnArgs?: ByteLike;
       amount?: LuxString | bigint;
       deposit?: LuxString | bigint;
-      memo?: string;
       gas?: TxGas;
       display?: ContractCallDisplay;
       expected?: ExpectedContext;

@@ -59,15 +59,16 @@ describe("discovery & registry trust boundaries", () => {
   });
 
   it("chooseProvider prioritizes discovered extensions, honors saved RDNS/legacy UUID, and never falls back silently", () => {
-    const reg = new ProviderRegistry();
+    const spoofReg = new ProviderRegistry();
     const spoofedDiscovered = createMockProvider({
       uuid: "spoof-1",
       rdns: "evil.spoof",
       transport: "web",
     });
-    const registeredDiscovered = reg.register(spoofedDiscovered.detail, "discovered");
+    const registeredDiscovered = spoofReg.register(spoofedDiscovered.detail, "discovered");
     expect(registeredDiscovered?.info.transport).toBe("extension");
-    reg.clearDiscovered();
+
+    const reg = new ProviderRegistry();
 
     const web = createMockProvider({ uuid: "web-1", rdns: "network.dusk.web-wallet", transport: "web" });
     const ext1 = createMockProvider({ uuid: "ext-1", rdns: "network.dusk.extension", transport: "extension" });

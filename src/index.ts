@@ -4,13 +4,7 @@ export {
   DUSK_REQUEST_PROVIDER_EVENT,
   DUSK_ANNOUNCE_PROVIDER_EVENT,
   DUSK_SELECTED_PROVIDER_STORAGE_KEY,
-  DUSK_PROVIDER_TRANSPORTS,
   isDuskProvider,
-  isDuskProviderInfo,
-  isDuskProviderDetail,
-  isDuskProviderTransport,
-  normalizeDuskProviderInfo,
-  normalizeDuskProviderDetail,
   announceDuskProvider,
   requestDuskProviders,
   subscribeDuskProviders,
@@ -29,6 +23,7 @@ export {
   type PrepareFromGestureOptions,
   type WebPopupProviderOptions,
   type DuskWebPopupProvider,
+  type DuskWebPopupProviderDetail,
 } from "./popup/provider.js";
 
 // Errors
@@ -39,6 +34,7 @@ export {
   toDuskError,
   rpcError,
   type DuskErrorReason,
+  type DuskSubmissionState,
   type DuskErrorOptions,
 } from "./errors.js";
 
@@ -110,7 +106,6 @@ export type {
   DuskProvider,
   DuskProviderDetail,
   ConnectOptions,
-  RequestShieldedAddressParams,
   ShieldedAddressResult,
   SwitchChainParams,
   PublicBalanceResult,

@@ -281,12 +281,16 @@ describe("popup protocol security & lifecycle", () => {
     let allowOpen = false;
     const { host, deliver } = makeFakeHostWindow(() => (allowOpen ? popup.win : null));
 
+    let aborted = false;
     const provider = createWebPopupProvider({
       connectUrl: CONNECT_URL,
       windowRef: host,
-      onPopupBlocked: async (ctx) => {
+      onPopupBlocked: (ctx) => {
+        ctx.signal.addEventListener("abort", () => {
+          aborted = true;
+        });
         allowOpen = true;
-        return ctx.open();
+        expect(ctx.retry()).toBe(true);
       },
     });
 
@@ -295,6 +299,7 @@ describe("popup protocol security & lifecycle", () => {
       params: { kind: "transfer", privacy: "public", to: "dest", amount: "100" },
     });
     await new Promise((r) => setTimeout(r, 0));
+    expect(aborted).toBe(true);
 
     deliver(
       WALLET_ORIGIN,
@@ -404,6 +409,81 @@ describe("popup protocol security & lifecycle", () => {
     provider.destroy();
     expect(isDuskError(await settled, "outcome_unknown")).toBe(true);
     expect(messageListeners.size).toBe(0);
+  });
+
+  it("handles onPopupBlocked cancel vs failed-retry, avoids duplicate window.open, closes idle prepared popups, and clears sticky keepOpenForFlow", async () => {
+    // 1. Cancel without retry -> popup_blocked_cancelled (sent: false); failed retry then cancel -> popup_blocked (sent: false)
+    for (const tryRetryFirst of [false, true]) {
+      let aborted = false;
+      const { host } = makeFakeHostWindow(() => null);
+      const p = createWebPopupProvider({
+        connectUrl: CONNECT_URL,
+        windowRef: host,
+        onPopupBlocked: (ctx) => {
+          ctx.signal.addEventListener("abort", () => {
+            aborted = true;
+          });
+          if (tryRetryFirst) expect(ctx.retry()).toBe(false);
+          ctx.cancel();
+        },
+      });
+      // prepareFromGesture blocked in same turn must NOT trigger a second window.open inside request()!
+      expect(p.prepareFromGesture()).toBe(false);
+      await expect(p.request({ method: "dusk_requestProfiles" })).rejects.toSatisfy((e: unknown) => {
+        if (!isDuskError(e, tryRetryFirst ? "popup_blocked" : "popup_blocked_cancelled")) return false;
+        return (e.data as { sent?: unknown })?.sent === false;
+      });
+      expect(aborted).toBe(true);
+      expect(host.open).toHaveBeenCalledTimes(tryRetryFirst ? 2 : 1);
+      p.destroy();
+    }
+
+    // 2. closePreparedPopup closes idle prepared popup, clears keepOpenForFlow, and never kills an active request
+    const popups = [makeFakePopupWindow(), makeFakePopupWindow()];
+    let openIdx = 0;
+    const { host, messageListeners, deliver } = makeFakeHostWindow(() => popups[openIdx++]?.win ?? null);
+    const p2 = createWebPopupProvider({ connectUrl: CONNECT_URL, windowRef: host });
+
+    expect(p2.prepareFromGesture({ keepOpenForFlow: true })).toBe(true);
+    expect(messageListeners.size).toBe(1);
+    p2.closePreparedPopup();
+    expect(popups[0]!.raw.close).toHaveBeenCalledTimes(1);
+    expect(messageListeners.size).toBe(0);
+
+    // Next request opens fresh popup and does NOT inherit stale keepOpenForFlow=true
+    const reqP = p2.request({ method: "dusk_requestProfiles" });
+    deliver(
+      WALLET_ORIGIN,
+      popups[1]!.win,
+      encodePopupEnvelope({ protocol: POPUP_PROTOCOL_ID, v: POPUP_PROTOCOL_VERSION, type: "READY", boot: BOOT })
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    // closePreparedPopup while request is active must be a no-op!
+    p2.closePreparedPopup();
+    expect(popups[1]!.raw.close).not.toHaveBeenCalled();
+
+    const env = parsePopupEnvelope(popups[1]!.posted[0]?.data);
+    if (!env.ok || env.msg.type !== "REQ") throw new Error("expected REQ");
+    deliver(
+      WALLET_ORIGIN,
+      popups[1]!.win,
+      encodePopupEnvelope({
+        protocol: POPUP_PROTOCOL_ID,
+        v: POPUP_PROTOCOL_VERSION,
+        type: "RES",
+        boot: BOOT,
+        sessionId: env.msg.sessionId,
+        requestId: env.msg.requestId,
+        ok: true,
+        result: [{ profileId: "p0", account: "acct0" }],
+        state: { authorized: true, chainId: "dusk:2", profiles: [{ profileId: "p0", account: "acct0" }] },
+      })
+    );
+    await reqP;
+    // Closed automatically because keepOpenForFlow was cleared!
+    expect(popups[1]!.raw.close).toHaveBeenCalledTimes(1);
+    expect(messageListeners.size).toBe(0);
+    p2.destroy();
   });
 
   it("ignores messages from untrusted origins or foreign Window sources", async () => {

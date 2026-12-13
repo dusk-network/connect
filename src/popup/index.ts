@@ -41,4 +41,5 @@ export {
   type PrepareFromGestureOptions,
   type WebPopupProviderOptions,
   type DuskWebPopupProvider,
+  type DuskWebPopupProviderDetail,
 } from "./provider.js";

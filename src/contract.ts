@@ -19,7 +19,7 @@ import type {
   TxHandle,
   WaitForTxOptions,
 } from "./types.js";
-import { bytesToHex, normalizeContractId } from "./values.js";
+import { bytesToHex, normalizeContractId, normalizeExpectedContext } from "./values.js";
 import { createDuskWallet, type DuskWallet, type DuskWalletOptions } from "./wallet.js";
 
 /** Transaction overrides for contract writes. */
@@ -27,12 +27,11 @@ export type ContractWriteOptions = {
   privacy?: "public" | "shielded";
   amount?: LuxString | bigint;
   deposit?: LuxString | bigint;
-  memo?: string;
   gas?: TxGas;
   display?: ContractCallDisplay;
   /** Target chain verified via `wallet.ensureChain()` before sending. */
   chain?: SwitchChainParams;
-  /** Pin expected wallet context (`chainId` / `account`). Auto-populated from session when omitted. */
+  /** Pin expected wallet context (`chainId` / `account`). Merged into captured session context when omitted or partial. */
   expected?: ExpectedContext;
   /** Call `wallet.connect()` automatically when disconnected. Default: `false` (fail closed). */
   autoConnect?: boolean;
@@ -47,7 +46,7 @@ export type CreateDuskContractOptions = {
   node?: DuskNodeClient;
   wallet?: DuskWallet;
   chain?: SwitchChainParams;
-  defaultWrite?: Omit<ContractWriteOptions, "chain" | "expected">;
+  defaultWrite?: Omit<ContractWriteOptions, "chain" | "expected" | "autoConnect">;
   fetch?: typeof fetch;
 };
 
@@ -72,7 +71,7 @@ export type DuskContractPreset = Readonly<{
   driver?: DuskDataDriver;
   driverUrl?: string;
   chain?: SwitchChainParams;
-  defaultWrite?: Omit<ContractWriteOptions, "chain" | "expected">;
+  defaultWrite?: Omit<ContractWriteOptions, "chain" | "expected" | "autoConnect">;
 }>;
 
 /** Options for {@link createDuskApp}. */
@@ -149,7 +148,6 @@ export function createDuskContract(opts: CreateDuskContractOptions): DuskContrac
       fnArgs: `0x${bytesToHex(encoded)}`,
       ...(merged.amount !== undefined ? { amount: merged.amount } : {}),
       ...(merged.deposit !== undefined ? { deposit: merged.deposit } : {}),
-      ...(merged.memo !== undefined ? { memo: merged.memo } : {}),
       ...(merged.gas !== undefined ? { gas: merged.gas } : {}),
       ...(merged.display !== undefined ? { display: merged.display } : {}),
       ...(writeOpts.expected !== undefined ? { expected: writeOpts.expected } : {}),
@@ -210,11 +208,12 @@ export function createDuskContract(opts: CreateDuskContractOptions): DuskContrac
       }
     }
 
-    const pinnedExpected: ExpectedContext =
-      writeOpts.expected ?? {
-        ...(activeNetwork ? { chainId: activeNetwork.chainId } : {}),
-        account: startAccount,
-      };
+    const explicitExpected = normalizeExpectedContext(writeOpts.expected);
+    const pinnedExpected: ExpectedContext = Object.freeze({
+      ...(activeNetwork ? { chainId: activeNetwork.chainId } : {}),
+      account: startAccount,
+      ...(explicitExpected ?? {}),
+    });
 
     const txParams = await prepare(fnName, args, {
       ...writeOpts,

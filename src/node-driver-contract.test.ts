@@ -240,6 +240,12 @@ describe("node, driver cache, and contract/app architecture", () => {
     expect(handle.hash).toBe(SAMPLE_TX_HASH);
     expect(ext.calls.at(-1)?.expected).toEqual({ chainId: "dusk:1", account: ACCT_0 });
 
+    // Partial or empty explicit expected merges with captured defaults (never wipes chainId or account!)
+    await demo.write("ping", { n: 2n }, { expected: { account: ACCT_0 } });
+    expect(ext.calls.at(-1)?.expected).toEqual({ chainId: "dusk:1", account: ACCT_0 });
+    await demo.write("ping", { n: 3n }, { expected: {} });
+    expect(ext.calls.at(-1)?.expected).toEqual({ chainId: "dusk:1", account: ACCT_0 });
+
     // Direct createDuskContract works standalone too
     const standalone = createDuskContract({ contractId: SAMPLE_CONTRACT_ID, driver: fakeDriver });
     expect(await standalone.version()).toBe("1.0.0");

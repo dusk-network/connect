@@ -375,7 +375,6 @@ export function normalizeTransactionParams(params: SendTransactionParams): Recor
     privacy: params.privacy,
   };
 
-  if (params.memo !== undefined) out.memo = String(params.memo);
   if (params.gas !== undefined) {
     const gas: Record<string, string> = {};
     if (params.gas.limit !== undefined) gas.limit = normalizeU64String(params.gas.limit, "gas.limit");
@@ -384,6 +383,7 @@ export function normalizeTransactionParams(params: SendTransactionParams): Recor
   }
 
   if (params.kind === "transfer") {
+    if (params.memo !== undefined) out.memo = String(params.memo);
     const to = typeof params.to === "string" ? params.to.trim() : "";
     if (!to) {
       throw new DuskError("invalid_params", "Transfer requires a recipient address (`to`)", {
@@ -393,6 +393,13 @@ export function normalizeTransactionParams(params: SendTransactionParams): Recor
     out.to = to;
     out.amount = normalizeU64String(params.amount, "amount");
     return out;
+  }
+
+  const rawMemo = (params as Record<string, unknown>).memo;
+  if (rawMemo !== undefined && rawMemo !== null && String(rawMemo) !== "") {
+    throw new DuskError("invalid_params", "memo is not allowed for contract_call", {
+      code: ERROR_CODES.INVALID_PARAMS,
+    });
   }
 
   try {

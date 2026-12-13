@@ -6,6 +6,7 @@ import {
 } from "./discovery.js";
 import { DuskError, ERROR_CODES, isDuskError } from "./errors.js";
 import type { DuskProvider } from "./types.js";
+import { createWebPopupProviderDetail } from "./popup/provider.js";
 import { createDuskWallet } from "./wallet.js";
 import { hexToAccount } from "./values.js";
 import { SAMPLE_ACCOUNT_HEX, SAMPLE_CONTRACT_ID, createMockProvider } from "./test/fixture.js";
@@ -80,7 +81,7 @@ describe("DuskWallet Parnas 0.5.0 session, multi-transport, and bug regressions"
     wallet.destroy();
   });
 
-  it("pins Bug #4: stale getProfiles() does not overwrite newer profilesChanged event", async () => {
+  it("pins Bug #4: stale refresh() does not overwrite newer profilesChanged event", async () => {
     let resolveStale!: (v: unknown) => void;
     const ext = createMockProvider({
       uuid: "ext-1",
@@ -93,13 +94,14 @@ describe("DuskWallet Parnas 0.5.0 session, multi-transport, and bug regressions"
             resolveStale = r;
           });
         }
+        if (req.method === "dusk_chainId") return "dusk:2";
         return null;
       },
     });
     const wallet = createDuskWallet({ provider: ext.provider, autoRefresh: false });
-    const pending = wallet.getProfiles();
+    const pending = wallet.refresh();
 
-    // Newer live event arrives while getProfiles() is still in flight.
+    // Newer live event arrives while refresh() is still in flight.
     ext.setState({ isAuthorized: true, profiles: [PROFILE_1] });
     ext.emit("profilesChanged", [PROFILE_1]);
     expect(wallet.state.session.status === "connected" && wallet.state.session.profile.account).toBe(ACCT_1);
@@ -107,7 +109,7 @@ describe("DuskWallet Parnas 0.5.0 session, multi-transport, and bug regressions"
     // Stale RPC now resolves with old PROFILE_0 -> must NOT overwrite PROFILE_1!
     resolveStale([PROFILE_0]);
     const returned = await pending;
-    expect(returned[0]?.account).toBe(ACCT_1);
+    expect(returned.session.status === "connected" && returned.session.profile.account).toBe(ACCT_1);
     expect(wallet.state.session.status === "connected" && wallet.state.session.profile.account).toBe(ACCT_1);
     wallet.destroy();
   });
@@ -417,12 +419,12 @@ describe("DuskWallet Parnas 0.5.0 session, multi-transport, and bug regressions"
       autoRefresh: false,
       providerReadTimeoutMs: 20,
     });
-    await expect(slowWallet.getProfiles()).rejects.toSatisfy((e: unknown) => isDuskError(e, "timeout"));
+    await expect(slowWallet.getCapabilities()).rejects.toSatisfy((e: unknown) => isDuskError(e, "timeout"));
     slowWallet.destroy();
     wallet.destroy();
   });
 
-  it("fails closed on unreadable public balance responses instead of fabricating zero", async () => {
+  it("fails closed on unreadable public balance and gas responses, and normalizes node fallback errors to DuskError", async () => {
     for (const bad of [null, {}, { value: undefined }, { value: "bad" }, { value: "-1" }, { value: "1.5" }]) {
       const ext = createMockProvider({
         uuid: "ext-1",
@@ -437,6 +439,40 @@ describe("DuskWallet Parnas 0.5.0 session, multi-transport, and bug regressions"
       );
       wallet.destroy();
     }
+
+    for (const badGas of [null, {}, { average: "1", max: "bad", median: "1", min: "1" }, { average: -1 }]) {
+      const ext = createMockProvider({
+        uuid: "ext-gas",
+        initialAuthorized: true,
+        initialChainId: "dusk:2",
+        initialProfiles: [PROFILE_0],
+        handler: (req) => (req.method === "dusk_estimateGas" ? badGas : null),
+      });
+      const wallet = createDuskWallet({ provider: ext.provider, autoRefresh: false });
+      await expect(wallet.estimateGas()).rejects.toSatisfy((e: unknown) => isDuskError(e, "internal"));
+      wallet.destroy();
+    }
+
+    // Node HTTP failure on fallback normalizes to DuskError (never raw Error)
+    const unsupportedExt = createMockProvider({
+      uuid: "ext-node-err",
+      initialAuthorized: true,
+      initialChainId: "dusk:2",
+      initialNode: TESTNET,
+      initialProfiles: [PROFILE_0],
+      handler: () => {
+        throw new DuskError("unsupported", "nope", { code: ERROR_CODES.UNSUPPORTED });
+      },
+    });
+    const nodeErrWallet = createDuskWallet({
+      provider: unsupportedExt.provider,
+      nodeUrl: "https://testnet.nodes.dusk.network",
+      fetch: vi.fn(async () => new Response("boom", { status: 500 })) as typeof fetch,
+      autoRefresh: false,
+    });
+    await expect(nodeErrWallet.getPublicBalance()).rejects.toSatisfy((e: unknown) => isDuskError(e, "internal"));
+    await expect(nodeErrWallet.estimateGas()).rejects.toSatisfy((e: unknown) => isDuskError(e, "internal"));
+    nodeErrWallet.destroy();
   });
 
   it("keeps connect({ providerId }) provisional on rejection and rejects mid-connect disconnect with session_changed", async () => {
@@ -555,7 +591,7 @@ describe("DuskWallet Parnas 0.5.0 session, multi-transport, and bug regressions"
     await expect(pending).resolves.toEqual({ hash: "cd".repeat(32), nonce: "9" });
   });
 
-  it("cancelling provisional connect({ providerId }) or requestShieldedAddress({ providerId }) keeps connected wallet A intact", async () => {
+  it("cancelling provisional connect({ providerId }) keeps connected wallet A intact", async () => {
     const extA = createMockProvider({
       uuid: "ext-a",
       rdns: "network.dusk.a",
@@ -568,7 +604,7 @@ describe("DuskWallet Parnas 0.5.0 session, multi-transport, and bug regressions"
       rdns: "network.dusk.b",
       transport: "web",
       handler: (req) => {
-        if (req.method === "dusk_requestProfiles" || req.method === "dusk_requestShieldedAddress") {
+        if (req.method === "dusk_requestProfiles") {
           throw new DuskError("user_rejected", "Cancelled", { code: ERROR_CODES.USER_REJECTED });
         }
         return null;
@@ -580,13 +616,6 @@ describe("DuskWallet Parnas 0.5.0 session, multi-transport, and bug regressions"
     expect(wallet.state.session.status).toBe("connected");
 
     await expect(wallet.connect({ providerId: "ext-b" })).rejects.toSatisfy((e: unknown) =>
-      isDuskError(e, "user_rejected")
-    );
-    expect(wallet.state.selectedProvider?.uuid).toBe("ext-a");
-    expect(wallet.state.session.status).toBe("connected");
-    expect(window.localStorage.getItem(DUSK_SELECTED_PROVIDER_STORAGE_KEY)).toContain("network.dusk.a");
-
-    await expect(wallet.requestShieldedAddress({ providerId: "ext-b" })).rejects.toSatisfy((e: unknown) =>
       isDuskError(e, "user_rejected")
     );
     expect(wallet.state.selectedProvider?.uuid).toBe("ext-a");
@@ -802,7 +831,7 @@ describe("DuskWallet Parnas 0.5.0 session, multi-transport, and bug regressions"
     expect(w1.state.capabilities?.chainId).toBe("dusk:1");
     expect(w1.state.capabilities?.nodeUrl).toBe(MAINNET.nodeUrl);
 
-    // 2. Event-less switchNetwork() cannot be undone by an older in-flight refresh().
+    // 2. Event-less ensureChain() cannot be undone by an older in-flight refresh().
     let resolveChain2!: (v: unknown) => void;
     let liveChain = "dusk:2";
     const eventless: DuskProvider = {
@@ -825,7 +854,7 @@ describe("DuskWallet Parnas 0.5.0 session, multi-transport, and bug regressions"
       off() {},
     };
     const w2 = createDuskWallet({ provider: eventless, storageKey: null });
-    await w2.switchNetwork({ chainId: "dusk:1" });
+    await w2.ensureChain({ chainId: "dusk:1" });
     resolveChain2("dusk:2");
     await new Promise((r) => setTimeout(r, 0));
     expect(w2.state.session.status === "connected" && w2.state.session.network).toMatchObject({
@@ -1107,19 +1136,16 @@ describe("DuskWallet Parnas 0.5.0 session, multi-transport, and bug regressions"
     expect(wAuto.state.selectedProvider?.uuid).toBe("ext-late");
     wAuto.destroy();
 
-    // 3. Saved missing extension announced during cancelled provisional connect AND requestShieldedAddress
+    // 3. Saved missing extension announced during cancelled provisional connect
     // is adopted immediately without remaining preferredProviderMissing.
-    for (const op of ["connect", "shielded"] as const) {
+    {
       window.localStorage.setItem(
         DUSK_SELECTED_PROVIDER_STORAGE_KEY,
         JSON.stringify({ v: 1, rdns: "network.dusk.ext" })
       );
       const wPref = createDuskWallet({ providers: [web.detail], autoRefresh: false });
       expect(wPref.state.preferredProviderMissing).toBe(true);
-      const p =
-        op === "connect"
-          ? wPref.connect({ providerId: "web-cancel" })
-          : wPref.requestShieldedAddress({ providerId: "web-cancel" });
+      const p = wPref.connect({ providerId: "web-cancel" });
       announceDuskProvider(extLate.detail);
       expect(wPref.state.preferredProviderMissing).toBe(true);
       rejectWeb(Object.assign(new Error("Rejected"), { code: 4001 }));
@@ -1310,5 +1336,151 @@ describe("DuskWallet Parnas 0.5.0 session, multi-transport, and bug regressions"
       wLock.signMessage({ message: "hi", expected: { chainId: "dusk:2" } })
     ).resolves.toMatchObject({ signature: "0xaa" });
     wLock.destroy();
+  });
+
+  it("classifies extension & request() sendTransaction outcomes fail-closed, auto-pins expected uniformly, and makes destroy() terminal & popup-owning", async () => {
+    const HASH = "ab".repeat(32);
+    // 1. Fail-closed outcome_unknown on extension across sendTransaction AND wallet.request("dusk_sendTransaction")
+    for (const viaRequest of [false, true]) {
+      const dispatch = (w: ReturnType<typeof createDuskWallet>) =>
+        viaRequest
+          ? w.request("dusk_sendTransaction", {
+              kind: "transfer",
+              privacy: "public",
+              to: ACCT_1,
+              amount: "1",
+            })
+          : w.sendTransaction({
+              kind: "transfer",
+              privacy: "public",
+              to: ACCT_1,
+              amount: "1",
+            });
+
+      // (a) Extension contentScript dropped background response (bare 4900) -> outcome_unknown
+      const extDrop = createMockProvider({
+        uuid: "ext-drop",
+        initialAuthorized: true,
+        initialChainId: "dusk:2",
+        initialNode: TESTNET,
+        initialProfiles: [PROFILE_0],
+        handler: () => {
+          throw { code: 4900, message: "The wallet stopped before it answered. Check its Activity before you try again." };
+        },
+      });
+      const wDrop = createDuskWallet({ provider: extDrop.provider, autoRefresh: false, storageKey: null });
+      await expect(dispatch(wDrop)).rejects.toSatisfy((e: unknown) =>
+        isDuskError(e, "outcome_unknown") && e.submission === "unknown"
+      );
+      // Auto-pinned expected context was sent on the wire even without explicit expected!
+      expect(extDrop.calls[0]?.expected).toEqual({ chainId: "dusk:2", account: ACCT_0 });
+      wDrop.destroy();
+
+      // (b) Extension walletEngine handed to node then lost connection ({ sent: "unknown", hash }) -> outcome_unknown + preserves hash
+      const extEngine = createMockProvider({
+        uuid: "ext-eng",
+        initialAuthorized: true,
+        initialChainId: "dusk:2",
+        initialNode: TESTNET,
+        initialProfiles: [PROFILE_0],
+        handler: () => {
+          throw { code: -32603, message: "connection lost", data: { sent: "unknown", hash: HASH } };
+        },
+      });
+      const wEng = createDuskWallet({ provider: extEngine.provider, autoRefresh: false, storageKey: null });
+      await expect(dispatch(wEng)).rejects.toSatisfy((e: unknown) =>
+        isDuskError(e, "outcome_unknown") &&
+        e.submission === "unknown" &&
+        (e.data as { hash?: string })?.hash === HASH
+      );
+      wEng.destroy();
+
+      // (c) Malformed/empty hash after dispatch -> outcome_unknown (never "internal")
+      const extBadHash = createMockProvider({
+        uuid: "ext-bad-hash",
+        initialAuthorized: true,
+        initialChainId: "dusk:2",
+        initialNode: TESTNET,
+        initialProfiles: [PROFILE_0],
+        handler: () => ({ hash: "not-a-64-hex-hash" }),
+      });
+      const wBad = createDuskWallet({ provider: extBadHash.provider, autoRefresh: false, storageKey: null });
+      await expect(dispatch(wBad)).rejects.toSatisfy((e: unknown) =>
+        isDuskError(e, "outcome_unknown") && e.submission === "unknown"
+      );
+      wBad.destroy();
+
+      // (d) Proven not-sent errors (4001, 4100, data.sent===false, context_changed, wrapped DuskError) -> submission === "not_sent"
+      for (const sample of [
+        { err: { code: 4001, message: "User rejected" }, reason: "user_rejected" as const },
+        { err: { code: 4100, message: "Unauthorized" }, reason: "unauthorized" as const },
+        { err: { code: -32603, message: "Insufficient funds", data: { sent: false } }, reason: "internal" as const },
+        { err: new Error("wrapped", { cause: new DuskError("context_changed", "shifted", { code: 4900 }) }), reason: "context_changed" as const },
+      ]) {
+        const extSafe = createMockProvider({
+          uuid: "ext-safe",
+          initialAuthorized: true,
+          initialChainId: "dusk:2",
+          initialNode: TESTNET,
+          initialProfiles: [PROFILE_0],
+          handler: () => {
+            throw sample.err;
+          },
+        });
+        const wSafe = createDuskWallet({ provider: extSafe.provider, autoRefresh: false, storageKey: null });
+        await expect(dispatch(wSafe)).rejects.toSatisfy((e: unknown) =>
+          isDuskError(e, sample.reason) && e.submission === "not_sent"
+        );
+        wSafe.destroy();
+      }
+    }
+
+    // 2. All signing methods auto-pin session context on extension too (and normalize wrapped DuskErrors!)
+    const extSign = createMockProvider({
+      uuid: "ext-sign",
+      initialAuthorized: true,
+      initialChainId: "dusk:2",
+      initialNode: TESTNET,
+      initialProfiles: [PROFILE_0],
+      handler: (req) => {
+        if (req.method === "dusk_signAuth") {
+          throw new Error("wrapper", { cause: new DuskError("user_rejected", "denied", { code: 4001 }) });
+        }
+        return { account: ACCT_0, signature: "0x11" };
+      },
+    });
+    const wSign = createDuskWallet({ provider: extSign.provider, autoRefresh: false, storageKey: null });
+    await wSign.signMessage({ message: "hi" });
+    expect(extSign.calls.at(-1)?.expected).toEqual({ chainId: "dusk:2", account: ACCT_0 });
+    await expect(wSign.signAuth({ nonce: "n1" })).rejects.toSatisfy((e: unknown) =>
+      isDuskError(e, "user_rejected")
+    );
+    wSign.destroy();
+
+    // 3. destroy() is terminal even for connect({ providerId }) and ensureChain(), and destroys configured popup providers
+    const fakePopup = { closed: false, focus: vi.fn(), close: vi.fn(() => { fakePopup.closed = true; }), postMessage: vi.fn() };
+    const fakeHost = {
+      location: { origin: "https://bridge.dusk.network" },
+      open: vi.fn(() => fakePopup as unknown as Window),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as Window;
+    const popupDetail = createWebPopupProviderDetail({
+      connectUrl: "https://wallet.dusk.network/connect.html",
+      windowRef: fakeHost,
+    });
+    const wOwn = createDuskWallet({ providers: [popupDetail], autoRefresh: false, storageKey: null });
+    expect(wOwn.prepareProviderGesture()).toBe(true);
+    expect(fakePopup.closed).toBe(false);
+    wOwn.destroy();
+    // Popup opened by configured provider was closed when wallet.destroy() ran!
+    expect(fakePopup.close).toHaveBeenCalledTimes(1);
+    await expect(wOwn.connect({ providerId: popupDetail.info.uuid })).rejects.toSatisfy((e: unknown) =>
+      isDuskError(e, "disconnected")
+    );
+    await expect(wOwn.ensureChain({ chainId: "dusk:2" })).rejects.toSatisfy((e: unknown) =>
+      isDuskError(e, "disconnected")
+    );
+    expect(fakeHost.open).toHaveBeenCalledTimes(1);
   });
 });

@@ -294,6 +294,6 @@ announce();
 
 ## Integration Verification
 
-Verify your provider directly against `createDuskWallet()` in a browser-like test environment (`jsdom` or `happy-dom`) by announcing via `dusk:announceProvider` and exercising discovery, `connect()`, `getProfiles()`, `getCapabilities()`, `ensureChain()`, `expected` context pinning, `disconnect()`, and provider events (`connect`, `disconnect`, `profilesChanged`, `chainChanged`, `duskNodeChanged`).
+Verify your provider directly against `createDuskWallet()` in a browser-like test environment (`jsdom` or `happy-dom`) by announcing via `dusk:announceProvider` and exercising discovery, `connect()`, `refresh()`, `getCapabilities()`, `ensureChain()`, `expected` context pinning, `disconnect()`, and provider events (`connect`, `disconnect`, `profilesChanged`, `chainChanged`, `duskNodeChanged`).
 
 See `src/wallet-inpage.integration.test.ts` and `examples/reference-wallet/` for reference harnesses.

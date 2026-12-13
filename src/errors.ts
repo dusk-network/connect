@@ -30,6 +30,7 @@ export type DuskErrorReason =
   | "outcome_unknown"
   | "timeout"
   | "popup_blocked"
+  | "popup_blocked_cancelled"
   | "context_changed"
   | "provider_changed"
   | "session_changed"
@@ -39,10 +40,14 @@ export type DuskErrorReason =
   | "invalid_params"
   | "internal";
 
+/** Broadcast certainty attached to `dusk_sendTransaction` failures. */
+export type DuskSubmissionState = "not_sent" | "unknown";
+
 /** Optional metadata attached to a {@link DuskError}. */
 export type DuskErrorOptions = {
   code?: number;
   data?: unknown;
+  submission?: DuskSubmissionState;
   cause?: unknown;
 };
 
@@ -52,6 +57,7 @@ export class DuskError extends Error {
   readonly reason: DuskErrorReason;
   readonly code?: number;
   readonly data?: unknown;
+  readonly submission?: DuskSubmissionState;
   override readonly cause?: unknown;
 
   constructor(reason: DuskErrorReason, message: string, options: DuskErrorOptions = {}) {
@@ -63,6 +69,9 @@ export class DuskError extends Error {
     if (options.data !== undefined) {
       this.data = options.data;
     }
+    if (options.submission === "not_sent" || options.submission === "unknown") {
+      this.submission = options.submission;
+    }
     if (options.cause !== undefined) {
       this.cause = options.cause;
     }
@@ -73,16 +82,19 @@ const DATA_REASON_MAP: Readonly<Record<string, DuskErrorReason>> = Object.freeze
   outcome_unknown: "outcome_unknown",
   context_changed: "context_changed",
   popup_blocked: "popup_blocked",
-  popup_blocked_cancelled: "user_rejected",
+  popup_blocked_cancelled: "popup_blocked_cancelled",
   request_timeout: "timeout",
 });
 
 function inferReason(code: number | undefined, data: unknown, fallback: DuskErrorReason): DuskErrorReason {
   if (data && typeof data === "object" && !Array.isArray(data)) {
-    const raw = (data as Record<string, unknown>).reason;
-    if (typeof raw === "string") {
-      const mapped = DATA_REASON_MAP[raw];
+    const rec = data as Record<string, unknown>;
+    if (typeof rec.reason === "string") {
+      const mapped = DATA_REASON_MAP[rec.reason];
       if (mapped) return mapped;
+    }
+    if (rec.sent === "unknown") {
+      return "outcome_unknown";
     }
   }
   switch (code) {
@@ -113,12 +125,33 @@ export function rpcError(code: number, message: string, data?: unknown): DuskErr
   });
 }
 
-/** Normalize any unknown thrown value into a {@link DuskError}. */
+/**
+ * Normalize any unknown thrown value (unwrapping a nested {@link DuskError} or wire error
+ * across up to 4 `.cause` hops) into a {@link DuskError}.
+ */
 export function toDuskError(err: unknown, fallbackReason: DuskErrorReason = "internal"): DuskError {
   if (err instanceof DuskError) return err;
+  const seen = new Set<unknown>();
+  let cur: unknown = err;
+  let code: number | undefined;
+  let data: unknown;
+  for (let depth = 0; depth <= 4 && cur != null && !seen.has(cur); depth++) {
+    seen.add(cur);
+    if (cur instanceof DuskError) return cur;
+    if (typeof cur === "object") {
+      const rec = cur as Record<string, unknown>;
+      if (code === undefined && typeof rec.code === "number" && Number.isFinite(rec.code)) {
+        code = rec.code;
+      }
+      if (data === undefined && rec.data !== undefined) {
+        data = rec.data;
+      }
+      cur = rec.cause;
+    } else {
+      break;
+    }
+  }
   const record = err && typeof err === "object" ? (err as Record<string, unknown>) : null;
-  const code = typeof record?.code === "number" && Number.isFinite(record.code) ? record.code : undefined;
-  const data = record?.data;
   const reason = inferReason(code, data, fallbackReason);
   const message =
     err instanceof Error
@@ -133,19 +166,7 @@ export function toDuskError(err: unknown, fallbackReason: DuskErrorReason = "int
   });
 }
 
-/**
- * Type guard checking whether `err` (or its `cause` chain, up to 4 hops) is a {@link DuskError},
- * optionally matching a specific {@link DuskErrorReason}.
- */
+/** Strict type guard checking whether `err` is a {@link DuskError}, optionally matching `reason`. */
 export function isDuskError(err: unknown, reason?: DuskErrorReason): err is DuskError {
-  const seen = new Set<unknown>();
-  let cur: unknown = err;
-  for (let depth = 0; depth <= 4 && cur != null && !seen.has(cur); depth++) {
-    seen.add(cur);
-    if (cur instanceof DuskError) {
-      if (!reason || cur.reason === reason) return true;
-    }
-    cur = typeof cur === "object" ? (cur as { cause?: unknown }).cause : undefined;
-  }
-  return false;
+  return err instanceof DuskError && (!reason || err.reason === reason);
 }

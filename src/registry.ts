@@ -145,11 +145,4 @@ export class ProviderRegistry {
   infos(): readonly DuskProviderInfo[] {
     return Object.freeze(this.entries().map((e) => e.info));
   }
-
-  /** Clear discovered entries while preserving configured entries. */
-  clearDiscovered(): void {
-    for (const [uuid, entry] of this._byUuid) {
-      if (entry.source === "discovered") this._byUuid.delete(uuid);
-    }
-  }
 }
