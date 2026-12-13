@@ -53,10 +53,12 @@ function renderProviderOptions(select, providers, selectedProviderId) {
 }
 
 function render(st) {
-  const installed = !!st.installed;
-  const walletCount = st.availableProviders?.length ?? 0;
-  const needsSelection = installed && walletCount > 1 && !st.providerId;
-  const connected = !!st.authorized && (st.profiles?.length ?? 0) > 0;
+  const providers = st.providers ?? [];
+  const installed = providers.length > 0;
+  const walletCount = providers.length;
+  const selectedId = st.selectedProvider?.uuid ?? "";
+  const needsSelection = installed && walletCount > 1 && !selectedId;
+  const connected = st.session.status === "connected";
 
   elStatus.textContent = !installed
     ? "No wallet discovered"
@@ -64,28 +66,26 @@ function render(st) {
       ? "Choose wallet"
       : connected
         ? "Connected"
-        : "Not connected";
+        : st.session.status === "locked"
+          ? "Locked"
+          : "Not connected";
   elWalletCount.textContent = String(walletCount);
-  elProviderName.textContent = st.providerInfo?.name ?? "—";
-  elAccount.textContent = connected ? shorten(st.selectedProfile?.account || st.profiles[0]?.account) : "—";
-  elChainId.textContent = st.chainId ?? "—";
+  elProviderName.textContent = st.selectedProvider?.name ?? "—";
+  elAccount.textContent = connected ? shorten(st.session.profile.account) : "—";
+  elChainId.textContent = st.session.status !== "disconnected" ? (st.session.network?.chainId ?? "—") : "—";
 
   if (elProviderSelect) {
-    const providers = st.availableProviders ?? [];
-    renderProviderOptions(elProviderSelect, providers, st.providerId);
+    renderProviderOptions(elProviderSelect, providers, selectedId);
   }
 }
 
 wallet.subscribe(render);
 
-elProviderSelect?.addEventListener("change", async () => {
+elProviderSelect?.addEventListener("change", () => {
   const providerId = elProviderSelect.value;
   if (!providerId) return;
-  await wallet.selectProvider(providerId).catch((error) => {
-    console.error("provider selection failed", error);
-  });
+  wallet.selectProvider(providerId);
 });
 
-await wallet.ready();
 // Non-interactive refresh so the UI is correct on load.
 await wallet.refresh().catch(() => {});

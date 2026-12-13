@@ -334,38 +334,39 @@ function renderWalletPanel() {
   elWalletChain.textContent = state.chainId;
 }
 
-const wallet = createDuskWallet({
-  preferredProviderId: fixture.info.uuid,
-});
+const wallet = createDuskWallet({ storageKey: null });
 
-wallet.on("profilesChanged", (profiles) => {
-  log(`dapp observed profilesChanged -> ${profiles.map((profile) => profile.account).join(", ") || "[]"}`);
-});
-
-wallet.on("chainChanged", (chainId) => {
-  log(`dapp observed chainChanged -> ${chainId}`);
-});
-
-wallet.on("duskNodeChanged", (payload) => {
-  log(`dapp observed duskNodeChanged -> ${payload.networkName} (${payload.nodeUrl})`);
-});
-
+let lastSessionKey = "";
 function renderSdkPanel(state) {
-  elSdkStatus.textContent = !state.installed
+  const installed = state.providers.length > 0;
+  const connected = state.session.status === "connected";
+  const net = state.session.status !== "disconnected" ? state.session.network : null;
+
+  elSdkStatus.textContent = !installed
     ? "No provider discovered"
-    : state.authorized
+    : connected
       ? "Connected"
-      : state.providerId
-        ? "Discovered"
-        : "Choose provider";
-  elSdkProvider.textContent = state.providerId ?? "-";
-  const profile = state.selectedProfile ?? state.profiles[0];
+      : state.session.status === "locked"
+        ? "Locked"
+        : state.selectedProvider
+          ? "Discovered"
+          : "Choose provider";
+  elSdkProvider.textContent = state.selectedProvider?.uuid ?? "-";
+  const profile = connected ? state.session.profile : null;
   elSdkAccount.textContent = profile?.account ?? "-";
   elSdkName.textContent = profile?.name ?? "-"; // For display only.
-  elSdkChain.textContent = state.chainId ?? "-";
-  elProviderSummary.textContent = state.availableProviders.length
-    ? `${state.availableProviders[0].name} | ${state.availableProviders[0].uuid} | ${state.availableProviders[0].rdns}`
+  elSdkChain.textContent = net?.chainId ?? "-";
+  elProviderSummary.textContent = state.providers.length
+    ? `${state.providers[0].name} | ${state.providers[0].uuid} | ${state.providers[0].rdns}`
     : "-";
+
+  const key = JSON.stringify([state.session.status, profile?.account ?? "", net?.chainId ?? "", net?.nodeUrl ?? ""]);
+  if (key !== lastSessionKey) {
+    lastSessionKey = key;
+    log(
+      `dapp observed session -> status=${state.session.status} account=${profile?.account ?? "-"} chain=${net?.chainId ?? "-"}`
+    );
+  }
 }
 
 wallet.subscribe((state) => {
@@ -374,7 +375,7 @@ wallet.subscribe((state) => {
 
 renderWalletPanel();
 fixture.announce();
-await wallet.ready();
+wallet.selectProvider(fixture.info.uuid);
 renderSdkPanel(wallet.state);
 
 $("btnAnnounce").addEventListener("click", () => {
@@ -393,8 +394,8 @@ $("btnDisconnectWallet").addEventListener("click", () => {
   fixture.disconnect();
 });
 
-$("btnDiscover").addEventListener("click", async () => {
-  await wallet.refresh();
+$("btnDiscover").addEventListener("click", () => {
+  wallet.discoverProviders();
   log("dapp requested rediscovery");
 });
 

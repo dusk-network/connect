@@ -1,25 +1,33 @@
 /**
  * Cross-origin top-level popup `window.postMessage` {@link DuskProvider} (`dusk.connect.popup` v1).
  *
- * Host dApps must serve `Cross-Origin-Opener-Policy: same-origin-allow-popups` (or omit COOP)
- * and call `prepareFromGesture({ keepOpenForFlow: true })` inside a click/tap handler for
- * multi-step flows or async pre-flight work (or supply `onPopupBlocked`).
+ * The `window` `"message"` listener is attached ONLY while a popup session is open,
+ * so creating this provider (including inside React StrictMode renders) leaks nothing.
  */
 
-import { bytesToHex, toBytes } from "../bytes.js";
 import { isDuskProviderTransport } from "../discovery.js";
-import { DuskWalletOutcomeUnknownError, ERROR_CODES, rpcError } from "../errors.js";
-import { normalizeContractId0x } from "../internal/contractId.js";
+import { DuskError, ERROR_CODES, rpcError } from "../errors.js";
 import type {
+  ByteLike,
   ChainId,
-  DuskNodeChangedPayload,
+  DuskNodePayload,
   DuskProfile,
   DuskProvider,
   DuskProviderCapabilities,
   DuskProviderDetail,
   DuskProviderInfo,
   DuskRpcRequest,
+  ExpectedContext,
+  SendTransactionParams,
 } from "../types.js";
+import {
+  bytesToHex,
+  normalizeContractId,
+  normalizeExpectedContext,
+  normalizeProfiles,
+  normalizeTransactionParams,
+  toBytes,
+} from "../values.js";
 import {
   POPUP_INTERACTIVE_METHODS,
   POPUP_KNOWN_CHAIN_IDS,
@@ -32,7 +40,6 @@ import {
   resolveWalletConnectUrl,
   toPlainJson,
   type PopupEnvelope,
-  type PopupExpectedContext,
   type PopupWalletStateHint,
 } from "./protocol.js";
 
@@ -42,12 +49,23 @@ export const DEFAULT_POPUP_FEATURES = "popup=yes,width=430,height=680";
 
 const LOCAL_READ_METHODS = ["dusk_getCapabilities", "dusk_chainId", "dusk_profiles"] as const;
 const UNSUPPORTED_METHODS = new Set(["dusk_getPublicBalance", "dusk_estimateGas"]);
-const TERMINAL_METHODS = new Set(["dusk_sendTransaction", "dusk_signMessage", "dusk_signTypedData", "dusk_signAuth", "dusk_disconnect"]);
-const PINNABLE_METHODS = new Set(["dusk_sendTransaction", "dusk_signMessage", "dusk_signTypedData", "dusk_signAuth"]);
+const TERMINAL_METHODS = new Set([
+  "dusk_sendTransaction",
+  "dusk_signMessage",
+  "dusk_signTypedData",
+  "dusk_signAuth",
+  "dusk_disconnect",
+]);
+const PINNABLE_METHODS = new Set([
+  "dusk_sendTransaction",
+  "dusk_signMessage",
+  "dusk_signTypedData",
+  "dusk_signAuth",
+]);
 const UNCERTAIN_ON_CLOSE_METHODS = new Set(["dusk_sendTransaction"]);
 
 const CLOSE_POLL_MS = 250;
-const WEB_POPUP_BRAND = Symbol.for("dusk.connect.webPopupProvider");
+const WEB_POPUP_BRAND: unique symbol = Symbol.for("dusk.connect.webPopupProvider") as never;
 const WIRE_HEADER = { protocol: POPUP_PROTOCOL_ID, v: POPUP_PROTOCOL_VERSION } as const;
 
 export type PopupBlockedContext = {
@@ -63,7 +81,7 @@ export type PrepareFromGestureOptions = {
   /** Keep the popup open across sequential non-terminal requests (e.g. connect -> switchNetwork -> send). */
   keepOpenForFlow?: boolean;
   /** Pin expected chainId/account context on the next signing/sending request. */
-  expected?: PopupExpectedContext;
+  expected?: ExpectedContext;
 };
 
 export type WebPopupProviderOptions = {
@@ -112,26 +130,26 @@ type InFlightRequest = {
   timer: ReturnType<typeof setTimeout> | null;
   cancelBlockedWait?: () => void;
 };
-type CachedWalletState = {
+type PopupState = {
   authorized: boolean;
   walletVersion: string;
   chainId: ChainId | null;
   nodeUrl: string;
   networkName: string;
-  profiles: DuskProfile[];
+  profiles: readonly DuskProfile[];
 };
 
-const emptyState = (): CachedWalletState => ({
+const emptyState = (): PopupState => ({
   authorized: false,
   walletVersion: "",
   chainId: null,
   nodeUrl: "",
   networkName: "",
-  profiles: [],
+  profiles: Object.freeze([]),
 });
+
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
-const cloneProfiles = (list: readonly DuskProfile[]): DuskProfile[] => list.map((p) => ({ ...p }));
 
 function deferred<T>(): Deferred<T> {
   let resolve!: (v: T) => void;
@@ -162,53 +180,17 @@ function safeClose(popup: Window | null | undefined): void {
   }
 }
 
-function encodeCheckedParam(field: string, value: unknown, encoder: (v: unknown) => string, hint: string): string {
-  if (typeof value !== "string" && !(value instanceof Uint8Array) && !(value instanceof ArrayBuffer) && !Array.isArray(value)) {
-    throw rpcError(ERROR_CODES.INVALID_PARAMS, `${field} must be ${hint}`);
-  }
-  try {
-    return encoder(value);
-  } catch (err) {
-    throw rpcError(ERROR_CODES.INVALID_PARAMS, err instanceof Error ? `${field}: ${err.message}` : `${field} is invalid`);
-  }
-}
-
-const encodeHexBytes = (field: string, value: unknown): string =>
-  encodeCheckedParam(field, value, (v) => "0x" + bytesToHex(toBytes(v)).toLowerCase(), "a hex string or byte array");
-
-const encodeContractId = (field: string, value: unknown): string =>
-  encodeCheckedParam(
-    field,
-    value,
-    (v) => normalizeContractId0x((v instanceof ArrayBuffer ? new Uint8Array(v) : v) as string | Uint8Array | number[]),
-    "32 bytes (0x + 64 hex chars)"
-  );
-
-function normalizeProfilesFromWire(raw: unknown): DuskProfile[] | null {
-  if (!Array.isArray(raw)) return null;
-  const out: DuskProfile[] = [];
-  for (let i = 0; i < raw.length; i++) {
-    const item = raw[i];
-    if (!isPlainObject(item)) continue;
-    const account = typeof item.account === "string" ? item.account.trim() : "";
-    if (!account) continue;
-    const next: DuskProfile = {
-      profileId: typeof item.profileId === "string" && item.profileId.trim() ? item.profileId.trim() : `profile:${i}`,
-      account,
-    };
-    if (typeof item.shieldedAddress === "string" && item.shieldedAddress.trim()) next.shieldedAddress = item.shieldedAddress.trim();
-    if (typeof item.name === "string" && item.name.trim()) next.name = item.name.trim();
-    out.push(next);
-  }
-  return out;
-}
-
 function normalizeInteractiveParams(method: string, params: unknown): unknown {
   if (method === "dusk_switchNetwork") {
     const raw = Array.isArray(params) ? params[0] : params;
-    if (!isPlainObject(raw)) throw rpcError(ERROR_CODES.INVALID_PARAMS, "dusk_switchNetwork requires { chainId }");
+    if (!isPlainObject(raw)) {
+      throw rpcError(ERROR_CODES.INVALID_PARAMS, "dusk_switchNetwork requires { chainId }");
+    }
     if (typeof raw.nodeUrl === "string" && raw.nodeUrl.trim()) {
-      throw rpcError(ERROR_CODES.INVALID_PARAMS, "Web wallet supports known Dusk chainId presets only; custom nodeUrl is unsupported");
+      throw rpcError(
+        ERROR_CODES.INVALID_PARAMS,
+        "Web wallet supports known Dusk chainId presets only; custom nodeUrl is unsupported"
+      );
     }
     const chainId = typeof raw.chainId === "string" ? raw.chainId.trim() : "";
     if (!POPUP_KNOWN_CHAIN_IDS.has(chainId)) {
@@ -216,40 +198,60 @@ function normalizeInteractiveParams(method: string, params: unknown): unknown {
     }
     return [{ chainId }];
   }
+
   if (method === "dusk_signMessage") {
-    return isPlainObject(params) && params.message !== undefined && typeof params.message !== "string"
-      ? { ...params, message: encodeHexBytes("message", params.message) }
-      : params;
-  }
-  if (method === "dusk_sendTransaction") {
-    if (!isPlainObject(params) || (params.kind !== "transfer" && params.kind !== "contract_call")) {
-      throw rpcError(ERROR_CODES.INVALID_PARAMS, 'dusk_sendTransaction requires an object with kind "transfer" or "contract_call"');
-    }
-    if (params.kind === "contract_call") {
-      const out: Record<string, unknown> = { ...params, contractId: encodeContractId("contractId", params.contractId) };
-      if (out.fnArgs !== undefined) out.fnArgs = encodeHexBytes("fnArgs", out.fnArgs);
-      return out;
+    if (isPlainObject(params) && params.message !== undefined && typeof params.message !== "string") {
+      try {
+        return { ...params, message: `0x${bytesToHex(toBytes(params.message))}` };
+      } catch (err) {
+        throw rpcError(
+          ERROR_CODES.INVALID_PARAMS,
+          err instanceof Error ? `message: ${err.message}` : "message is invalid"
+        );
+      }
     }
     return params;
   }
+
+  if (method === "dusk_sendTransaction") {
+    return normalizeTransactionParams(params as SendTransactionParams);
+  }
+
   if (method === "dusk_watchAsset") {
     if (!isPlainObject(params) || !isPlainObject(params.options)) {
       throw rpcError(ERROR_CODES.INVALID_PARAMS, "dusk_watchAsset requires { type, options }");
     }
-    const nextOptions: Record<string, unknown> = {
-      ...params.options,
-      contractId: encodeContractId("options.contractId", params.options.contractId),
-    };
+    let contractId: string;
+    try {
+      contractId = normalizeContractId(params.options.contractId as ByteLike);
+    } catch (err) {
+      throw rpcError(
+        ERROR_CODES.INVALID_PARAMS,
+        err instanceof Error ? `options.contractId: ${err.message}` : "options.contractId is invalid"
+      );
+    }
+    const nextOptions: Record<string, unknown> = { ...params.options, contractId };
     if (typeof nextOptions.tokenId === "bigint") nextOptions.tokenId = nextOptions.tokenId.toString();
     return { ...params, options: nextOptions };
   }
+
   return params;
 }
 
-function makeOutcomeUnknownError(prefix: string, req?: Pick<InFlightRequest, "requestId" | "method"> | null): DuskWalletOutcomeUnknownError {
-  return new DuskWalletOutcomeUnknownError(
+function makeOutcomeUnknownError(
+  prefix: string,
+  req?: Pick<InFlightRequest, "requestId" | "method"> | null
+): DuskError {
+  return new DuskError(
+    "outcome_unknown",
     `${prefix} after requesting your transaction. If you approved it, it may have gone through — check your wallet activity before trying again.`,
-    req ? { data: { requestId: req.requestId, method: req.method } } : undefined
+    {
+      code: ERROR_CODES.DISCONNECTED,
+      data: {
+        reason: "outcome_unknown",
+        ...(req ? { requestId: req.requestId, method: req.method } : {}),
+      },
+    }
   );
 }
 
@@ -271,7 +273,9 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
 
   let selfOrigin: string | undefined;
   try {
-    if (typeof win.location?.origin === "string" && win.location.origin !== "null") selfOrigin = win.location.origin;
+    if (typeof win.location?.origin === "string" && win.location.origin !== "null") {
+      selfOrigin = win.location.origin;
+    }
   } catch {
     selfOrigin = undefined;
   }
@@ -313,8 +317,9 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
   });
 
   let destroyed = false;
-  let state = emptyState();
-  let pendingFlow: { keepOpenForFlow?: boolean; expected?: PopupExpectedContext } = {};
+  let messageAttached = false;
+  let state: PopupState = emptyState();
+  let pendingFlow: { keepOpenForFlow?: boolean; expected?: ExpectedContext } = {};
   let session: ActiveSession | null = null;
   let inFlight: InFlightRequest | null = null;
   let requestCounter = 0;
@@ -330,31 +335,62 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
     }
   };
 
-  function applyWalletState(hint: PopupWalletStateHint | undefined, fallbackProfiles?: DuskProfile[]): void {
+  function attachMessageListener(): void {
+    if (messageAttached || destroyed) return;
+    win.addEventListener("message", onMessage);
+    messageAttached = true;
+  }
+
+  function detachMessageListener(): void {
+    if (!messageAttached) return;
+    win.removeEventListener("message", onMessage);
+    messageAttached = false;
+  }
+
+  function applyWalletState(
+    hint: PopupWalletStateHint | undefined,
+    fallbackProfiles?: readonly DuskProfile[]
+  ): void {
     const prev = { ...state, profilesJson: JSON.stringify(state.profiles) };
+    const next: PopupState = { ...state };
     if (hint) {
-      if (typeof hint.authorized === "boolean") state.authorized = hint.authorized;
-      if (typeof hint.walletVersion === "string") state.walletVersion = hint.walletVersion.trim();
+      if (typeof hint.authorized === "boolean") next.authorized = hint.authorized;
+      if (typeof hint.walletVersion === "string") next.walletVersion = hint.walletVersion.trim();
       if (hint.chainId === null || (typeof hint.chainId === "string" && hint.chainId.trim())) {
-        state.chainId = hint.chainId === null ? null : hint.chainId.trim();
+        next.chainId = hint.chainId === null ? null : hint.chainId.trim();
       }
-      if (typeof hint.nodeUrl === "string") state.nodeUrl = hint.nodeUrl.trim();
-      if (typeof hint.networkName === "string") state.networkName = hint.networkName.trim();
-      const normalized = hint.profiles !== undefined ? normalizeProfilesFromWire(hint.profiles) : null;
-      if (normalized) state.profiles = normalized;
+      if (typeof hint.nodeUrl === "string") next.nodeUrl = hint.nodeUrl.trim();
+      if (typeof hint.networkName === "string") next.networkName = hint.networkName.trim();
+      if (hint.profiles !== undefined) next.profiles = normalizeProfiles(hint.profiles);
     }
     if (fallbackProfiles) {
-      state.authorized = fallbackProfiles.length > 0;
-      state.profiles = cloneProfiles(fallbackProfiles);
+      if (hint?.authorized === undefined) next.authorized = fallbackProfiles.length > 0;
+      if (hint?.profiles === undefined) next.profiles = normalizeProfiles(fallbackProfiles);
     }
-    if (!state.authorized) state = emptyState();
+    state = next.authorized ? next : emptyState();
 
-    if (!prev.authorized && state.authorized && state.chainId) emit("connect", { chainId: state.chainId });
-    if (state.authorized && state.chainId && state.chainId !== prev.chainId) emit("chainChanged", state.chainId);
-    if (state.authorized && state.chainId && state.nodeUrl && (state.chainId !== prev.chainId || state.nodeUrl !== prev.nodeUrl)) {
-      emit("duskNodeChanged", { chainId: state.chainId, nodeUrl: state.nodeUrl, networkName: state.networkName } satisfies DuskNodeChangedPayload);
+    // All state fields are updated atomically before emitting any event.
+    if (state.authorized && state.chainId && state.chainId !== prev.chainId) {
+      emit("chainChanged", state.chainId);
     }
-    if (JSON.stringify(state.profiles) !== prev.profilesJson) emit("profilesChanged", cloneProfiles(state.profiles));
+    if (
+      state.authorized &&
+      state.chainId &&
+      state.nodeUrl &&
+      (state.chainId !== prev.chainId || state.nodeUrl !== prev.nodeUrl)
+    ) {
+      emit("duskNodeChanged", {
+        chainId: state.chainId,
+        nodeUrl: state.nodeUrl,
+        networkName: state.networkName,
+      } satisfies DuskNodePayload);
+    }
+    if (JSON.stringify(state.profiles) !== prev.profilesJson) {
+      emit("profilesChanged", [...state.profiles]);
+    }
+    if (!prev.authorized && state.authorized && state.chainId) {
+      emit("connect", { chainId: state.chainId });
+    }
     if (prev.authorized && !state.authorized) {
       emit("disconnect", { code: ERROR_CODES.DISCONNECTED, message: "Disconnected from Dusk Web Wallet" });
     }
@@ -362,7 +398,9 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
 
   function postEnvelope(target: ActiveSession, envelope: PopupEnvelope): void {
     if (!isPopupAlive(target.popup)) {
-      throw rpcError(ERROR_CODES.DISCONNECTED, "Dusk Web Wallet popup is closed", { reason: "popup_closed" });
+      throw rpcError(ERROR_CODES.DISCONNECTED, "Dusk Web Wallet popup is closed", {
+        reason: "popup_closed",
+      });
     }
     target.popup.postMessage(encodePopupEnvelope(envelope), walletOrigin);
   }
@@ -378,7 +416,13 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
     target.closePoller = null;
     if (opts.notifyReason && target.boot && isPopupAlive(target.popup)) {
       try {
-        postEnvelope(target, { ...WIRE_HEADER, type: "CLOSE", boot: target.boot, sessionId: target.sessionId, reason: opts.notifyReason });
+        postEnvelope(target, {
+          ...WIRE_HEADER,
+          type: "CLOSE",
+          boot: target.boot,
+          sessionId: target.sessionId,
+          reason: opts.notifyReason,
+        });
       } catch {
         // best-effort teardown signal
       }
@@ -387,10 +431,15 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
     if (!target.ready) {
       target.readyDeferred.reject(
         opts.abortError ??
-          rpcError(ERROR_CODES.DISCONNECTED, "Dusk Web Wallet popup closed before ready", { reason: "coop_or_popup_closed" })
+          rpcError(ERROR_CODES.DISCONNECTED, "Dusk Web Wallet popup closed before ready", {
+            reason: "coop_or_popup_closed",
+          })
       );
     }
-    if (session === target) session = null;
+    if (session === target) {
+      session = null;
+      detachMessageListener();
+    }
   }
 
   function settleInFlightError(err: Error): void {
@@ -409,7 +458,9 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
       const err =
         req.signingStarted && UNCERTAIN_ON_CLOSE_METHODS.has(req.method)
           ? makeOutcomeUnknownError("Timed out waiting for Dusk Web Wallet", req)
-          : rpcError(ERROR_CODES.DISCONNECTED, `Dusk Web Wallet ${req.method} timed out`, { reason: "request_timeout" });
+          : rpcError(ERROR_CODES.DISCONNECTED, `Dusk Web Wallet ${req.method} timed out`, {
+              reason: "request_timeout",
+            });
       if (TERMINAL_METHODS.has(req.method)) pendingFlow = {};
       teardownSession(active, { closePopup: true, notifyReason: "request_timeout", abortError: err });
       settleInFlightError(err);
@@ -433,7 +484,9 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
           : activeReq?.dispatched && reason !== "popup_reloaded"
             ? rpcError(
                 ERROR_CODES.USER_REJECTED,
-                reason === "wallet_closed" ? "Dusk Web Wallet ended the popup session" : "User closed the Dusk Web Wallet popup",
+                reason === "wallet_closed"
+                  ? "Dusk Web Wallet ended the popup session"
+                  : "User closed the Dusk Web Wallet popup",
                 { reason }
               )
             : rpcError(
@@ -479,6 +532,7 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
       if (!isPopupAlive(next.popup)) handleUnexpectedPopupLoss(next, "popup_closed");
     }, CLOSE_POLL_MS);
     session = next;
+    attachMessageListener();
     return next;
   }
 
@@ -502,7 +556,9 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
       return;
     }
 
-    if (!session.ready || !session.boot || msg.boot !== session.boot || msg.sessionId !== session.sessionId) return;
+    if (!session.ready || !session.boot || msg.boot !== session.boot || msg.sessionId !== session.sessionId) {
+      return;
+    }
     if (msg.type === "CLOSE") return handleUnexpectedPopupLoss(session, "wallet_closed");
     if (!inFlight || inFlight.session !== session || msg.requestId !== inFlight.requestId) return;
 
@@ -540,12 +596,14 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
       const keepAlive = msg.ok && !isTerminal && pendingFlow.keepOpenForFlow === true;
       if (isTerminal || !msg.ok) pendingFlow = {};
 
-      // Retire session BEFORE clearing inFlight and running listeners so a listener can start another RPC cleanly.
-      // On wallet-reported outcome_unknown, leave the popup open so the wallet's own guidance screen stays visible.
+      // Retire session BEFORE clearing inFlight and running listeners.
+      // Leave popup open on wallet-reported outcome_unknown so guidance stays visible.
       if (!keepAlive) {
         teardownSession(
           currentSession,
-          isWalletOutcomeUnknown ? { closePopup: false } : { closePopup: true, notifyReason: "completed" }
+          isWalletOutcomeUnknown
+            ? { closePopup: false }
+            : { closePopup: true, notifyReason: "completed" }
         );
       }
       inFlight = null;
@@ -554,7 +612,7 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
       if (msg.ok) {
         const plainResult = toPlainJson(msg.result);
         if (req.method === "dusk_requestProfiles") {
-          applyWalletState(plainState, normalizeProfilesFromWire(plainResult) ?? undefined);
+          applyWalletState(plainState, normalizeProfiles(plainResult));
         } else if (req.method === "dusk_disconnect" && plainResult) {
           applyWalletState({ ...plainState, authorized: false, profiles: [] });
         } else if (plainState) {
@@ -566,14 +624,15 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
         const plainData = msg.error.data !== undefined ? toPlainJson(msg.error.data) : undefined;
         req.deferred.reject(
           isWalletOutcomeUnknown
-            ? new DuskWalletOutcomeUnknownError(msg.error.message, { data: plainData })
+            ? new DuskError("outcome_unknown", msg.error.message, {
+                code: ERROR_CODES.DISCONNECTED,
+                data: plainData,
+              })
             : rpcError(msg.error.code, msg.error.message, plainData)
         );
       }
     }
   }
-
-  win.addEventListener("message", onMessage);
 
   function openPopupSync(): Window | null {
     try {
@@ -587,7 +646,11 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
   function prepareFromGesture(prepOpts: PrepareFromGestureOptions = {}): boolean {
     if (destroyed || inFlight) return false;
     if (prepOpts.keepOpenForFlow !== undefined) pendingFlow.keepOpenForFlow = prepOpts.keepOpenForFlow;
-    if (prepOpts.expected) pendingFlow.expected = { ...prepOpts.expected };
+    if (prepOpts.expected) {
+      const normalizedExpected = normalizeExpectedContext(prepOpts.expected);
+      if (normalizedExpected) pendingFlow.expected = normalizedExpected;
+      else delete pendingFlow.expected;
+    }
     if (session && isPopupAlive(session.popup)) {
       try {
         session.popup.focus?.();
@@ -604,7 +667,7 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
   }
 
   function buildCapabilities(): DuskProviderCapabilities {
-    return {
+    return Object.freeze({
       provider: "dusk-web-popup",
       ...(state.authorized
         ? {
@@ -614,35 +677,42 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
             ...(state.networkName ? { networkName: state.networkName } : {}),
           }
         : {}),
-      methods: [...LOCAL_READ_METHODS, ...POPUP_INTERACTIVE_METHODS],
-      txKinds: ["transfer", "contract_call"],
-      limits: { ...POPUP_LIMITS },
-      features: {
+      methods: Object.freeze([...LOCAL_READ_METHODS, ...POPUP_INTERACTIVE_METHODS]),
+      txKinds: Object.freeze(["transfer", "contract_call"] as const),
+      limits: POPUP_LIMITS,
+      features: Object.freeze({
         shieldedRead: false,
         shieldedRecipients: true,
         shieldedReceiveAddress: true,
         signMessage: true,
         signTypedData: true,
-        signTypedDataVersions: [1],
+        signTypedDataVersions: Object.freeze([1]),
         signAuth: true,
         contractCallPrivacy: true,
         watchAsset: true,
-      },
-    } as DuskProviderCapabilities;
+      }),
+    });
   }
 
-  function resolveExpectedForMethod(method: string): PopupExpectedContext | undefined {
+  function resolveExpectedForMethod(
+    method: string,
+    explicit?: ExpectedContext
+  ): ExpectedContext | undefined {
     if (!PINNABLE_METHODS.has(method)) return undefined;
+    const pinnedExplicit = normalizeExpectedContext(explicit);
+    if (pinnedExplicit) {
+      delete pendingFlow.expected;
+      return pinnedExplicit;
+    }
     if (pendingFlow.expected) {
       const pinned = { ...pendingFlow.expected };
       delete pendingFlow.expected;
       return pinned;
     }
     if (method === "dusk_sendTransaction" && state.authorized) {
-      const auto: PopupExpectedContext = {
-        ...(state.chainId ? { chainId: state.chainId } : {}),
-        ...(state.profiles[0]?.account ? { account: state.profiles[0].account } : {}),
-      };
+      const auto: { chainId?: ChainId; account?: string } = {};
+      if (state.chainId) auto.chainId = state.chainId;
+      if (state.profiles[0]?.account) auto.account = state.profiles[0].account;
       if (auto.chainId || auto.account) return auto;
     }
     return undefined;
@@ -717,22 +787,29 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
 
     if (method === "dusk_getCapabilities") return buildCapabilities() as T;
     if (method === "dusk_chainId") return (state.authorized ? state.chainId : null) as T;
-    if (method === "dusk_profiles") return (state.authorized ? cloneProfiles(state.profiles) : []) as T;
+    if (method === "dusk_profiles") return (state.authorized ? [...state.profiles] : []) as T;
     if (UNSUPPORTED_METHODS.has(method)) {
-      throw rpcError(ERROR_CODES.UNSUPPORTED, `${method} is not supported over the web-wallet popup transport; query the Dusk node directly`);
+      throw rpcError(
+        ERROR_CODES.UNSUPPORTED,
+        `${method} is not supported over the web-wallet popup transport; query the Dusk node directly`
+      );
     }
     if (!POPUP_INTERACTIVE_METHODS.has(method)) {
       throw rpcError(ERROR_CODES.METHOD_NOT_FOUND, `Method not supported: ${method}`);
     }
 
     let normalizedParams: unknown;
+    let expected: ExpectedContext | undefined;
     try {
       normalizedParams = normalizeInteractiveParams(method, args.params);
+      expected = resolveExpectedForMethod(method, args.expected);
     } catch (err) {
       if (TERMINAL_METHODS.has(method)) pendingFlow = {};
       throw err;
     }
-    if (inFlight) throw rpcError(ERROR_CODES.REQUEST_PENDING, "Another Dusk Web Wallet request is already pending");
+    if (inFlight) {
+      throw rpcError(ERROR_CODES.REQUEST_PENDING, "Another Dusk Web Wallet request is already pending");
+    }
 
     const requestId = `req-${++requestCounter}-${randomHex16().slice(0, 8)}`;
     const reqDeferred = deferred<unknown>();
@@ -753,12 +830,18 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
         teardownSession(session, { closePopup: false });
         let popup = openPopupSync();
         let cancelledByUser = false;
-        if (!popup && options.onPopupBlocked) ({ popup, cancelledByUser } = await waitForBlockedRecovery(pending, method));
+        if (!popup && options.onPopupBlocked) {
+          ({ popup, cancelledByUser } = await waitForBlockedRecovery(pending, method));
+        }
         if (destroyed || inFlight !== pending) return (await reqDeferred.promise) as T;
         if (!popup) {
           throw cancelledByUser
-            ? rpcError(ERROR_CODES.USER_REJECTED, "User cancelled opening the Dusk Web Wallet popup", { reason: "popup_blocked_cancelled" })
-            : rpcError(ERROR_CODES.DISCONNECTED, "Dusk Web Wallet popup was blocked by the browser", { reason: "popup_blocked" });
+            ? rpcError(ERROR_CODES.USER_REJECTED, "User cancelled opening the Dusk Web Wallet popup", {
+                reason: "popup_blocked_cancelled",
+              })
+            : rpcError(ERROR_CODES.DISCONNECTED, "Dusk Web Wallet popup was blocked by the browser", {
+                reason: "popup_blocked",
+              });
         }
         active = createSessionFromPopup(popup);
       }
@@ -767,7 +850,6 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
       const boot = await active.readyDeferred.promise;
       if (destroyed || inFlight !== pending) return (await reqDeferred.promise) as T;
 
-      const expected = resolveExpectedForMethod(method);
       const encoded = encodePopupEnvelope({
         ...WIRE_HEADER,
         type: "REQ",
@@ -781,7 +863,9 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
 
       armRequestTimer(pending, active);
       if (!isPopupAlive(active.popup)) {
-        throw rpcError(ERROR_CODES.DISCONNECTED, "Dusk Web Wallet popup closed before dispatch", { reason: "popup_closed" });
+        throw rpcError(ERROR_CODES.DISCONNECTED, "Dusk Web Wallet popup closed before dispatch", {
+          reason: "popup_closed",
+        });
       }
       pending.dispatched = true;
       active.popup.postMessage(encoded, walletOrigin);
@@ -790,7 +874,11 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
       const error = err instanceof Error ? err : new Error(String(err));
       if (inFlight === pending) {
         pendingFlow = {};
-        teardownSession(pending.session, { closePopup: true, notifyReason: "dapp_closed", abortError: error });
+        teardownSession(pending.session, {
+          closePopup: true,
+          notifyReason: "dapp_closed",
+          abortError: error,
+        });
         settleInFlightError(error);
       }
       return (await reqDeferred.promise) as T;
@@ -798,39 +886,49 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
   }
 
   const on = (eventName: string, handler: (...args: any[]) => void): void => {
-    if (destroyed) return;
+    if (typeof handler !== "function") return;
     let set = listeners.get(eventName);
-    if (!set) listeners.set(eventName, (set = new Set()));
+    if (!set) {
+      set = new Set();
+      listeners.set(eventName, set);
+    }
     set.add(handler);
   };
-  const removeListener = (eventName: string, handler: (...args: any[]) => void): void => {
+
+  const off = (eventName: string, handler: (...args: any[]) => void): void => {
     listeners.get(eventName)?.delete(handler);
   };
+
   const once = (eventName: string, handler: (...args: any[]) => void): void => {
-    const wrapped = (...args: any[]) => {
-      removeListener(eventName, wrapped);
+    if (typeof handler !== "function") return;
+    const wrapper = (...args: any[]) => {
+      off(eventName, wrapper);
       handler(...args);
     };
-    on(eventName, wrapped);
-  };
-  const removeAllListeners = (eventName?: string): void => {
-    if (eventName === undefined) listeners.clear();
-    else listeners.delete(eventName);
+    on(eventName, wrapper);
   };
 
-  function destroy(): void {
+  const removeAllListeners = (eventName?: string): void => {
+    if (eventName) listeners.delete(eventName);
+    else listeners.clear();
+  };
+
+  const destroy = (): void => {
     if (destroyed) return;
     destroyed = true;
     pendingFlow = {};
-    win.removeEventListener("message", onMessage);
+    const active = session;
     const err =
       inFlight?.signingStarted && UNCERTAIN_ON_CLOSE_METHODS.has(inFlight.method)
         ? makeOutcomeUnknownError("Dusk Web Wallet provider was destroyed", inFlight)
-        : rpcError(ERROR_CODES.DISCONNECTED, "Dusk Web Wallet provider has been destroyed", { reason: "provider_destroyed" });
-    teardownSession(session, { closePopup: true, notifyReason: "dapp_closed", abortError: err });
+        : rpcError(ERROR_CODES.DISCONNECTED, "Dusk Web Wallet provider was destroyed", {
+            reason: "provider_destroyed",
+          });
+    teardownSession(active, { closePopup: true, notifyReason: "dapp_closed", abortError: err });
+    detachMessageListener();
     settleInFlightError(err);
     listeners.clear();
-  }
+  };
 
   return {
     [WEB_POPUP_BRAND]: true,
@@ -838,32 +936,40 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
     walletOrigin,
     connectUrl,
     info,
-    request,
-    on,
-    once,
-    removeListener,
-    off: removeListener,
-    removeAllListeners,
-    isConnected: () => !destroyed,
+    get isBusy() {
+      return inFlight !== null;
+    },
     get chainId() {
       return state.authorized ? state.chainId : null;
     },
+    get node() {
+      return state.authorized && state.chainId && state.nodeUrl
+        ? Object.freeze({
+            chainId: state.chainId,
+            nodeUrl: state.nodeUrl,
+            ...(state.networkName ? { networkName: state.networkName } : {}),
+          })
+        : null;
+    },
     get profiles() {
-      return state.authorized ? cloneProfiles(state.profiles) : [];
+      return state.authorized ? state.profiles : Object.freeze([]);
     },
     get isAuthorized() {
       return state.authorized;
     },
-    get isBusy() {
-      return Boolean(inFlight || (session && isPopupAlive(session.popup)));
-    },
+    request,
+    on,
+    once,
+    off,
+    removeListener: off,
+    removeAllListeners,
     prepareFromGesture,
     destroy,
   };
 }
 
-/** Create a {@link DuskProviderDetail} wrapping a {@link DuskWebPopupProvider}. */
+/** Create a {@link DuskProviderDetail} wrapping a new {@link DuskWebPopupProvider}. */
 export function createWebPopupProviderDetail(options: WebPopupProviderOptions): DuskProviderDetail {
   const provider = createWebPopupProvider(options);
-  return { info: { ...provider.info }, provider };
+  return Object.freeze({ info: provider.info, provider });
 }

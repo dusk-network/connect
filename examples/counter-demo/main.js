@@ -3,14 +3,14 @@
  * ------------------------------------------------------------
  * - Uses Dusk wallet discovery + explicit provider selection
  * - Uses createDuskApp() + auto-generated WASM data-driver
- * - Reads via contract.call.*
- * - Writes via contract.write.* with tx.onStatus + tx.wait
+ * - Reads via contract.read(...)
+ * - Writes via contract.write(...) with tx.wait(...)
  *
  * This demo tests the #[contract] macro from dusk-wasm.
  */
 
 import { defineDuskConnectButton } from "../../dist/ui.js";
-import { createDuskApp, DUSK_CHAIN_PRESETS } from "../../dist/index.js";
+import { createDuskApp } from "../../dist/index.js";
 
 defineDuskConnectButton();
 
@@ -39,12 +39,12 @@ function normalizeNetwork(net) {
 function chainIdForNetwork(net) {
   switch (net) {
     case "mainnet":
-      return DUSK_CHAIN_PRESETS.mainnet;
+      return "dusk:1";
     case "devnet":
-      return DUSK_CHAIN_PRESETS.devnet;
+      return "dusk:3";
     case "testnet":
     default:
-      return DUSK_CHAIN_PRESETS.testnet;
+      return "dusk:2";
   }
 }
 
@@ -80,18 +80,12 @@ const cfg = {
 
 const dusk = createDuskApp({
   nodeUrl: cfg.nodeUrl,
-  chain: { chainId: chainIdForNetwork(cfg.network) },
-  autoConnect: true,
   contracts: {
     counter: {
-      name: "Counter",
       contractId: cfg.contractId,
       driverUrl: cfg.driverUrl,
-      methodSigs: {
-        read_value: "read_value()",
-        increment: "increment()",
-        init: "init(u32)",
-      },
+      chain: { chainId: chainIdForNetwork(cfg.network) },
+      defaultWrite: { autoConnect: true },
     },
   },
 });
@@ -167,7 +161,7 @@ async function syncCounter() {
   setBadge(ui.syncBadge, "info", "loading");
 
   try {
-    const value = await c.call.read_value();
+    const value = await c.read("read_value");
     ui.vCounter.textContent = String(value);
     setBadge(ui.syncBadge, "ok", "synced");
     log(`read_value() = ${value}`);
@@ -199,37 +193,22 @@ async function sendTx(fnName, args) {
 
   try {
     /** @type {import("@dusk/connect").TxHandle} */
-    const tx =
-      args === undefined
-        ? await c.write[fnName](undefined, { amount: "0", deposit: "0" })
-        : await c.write[fnName](args, { amount: "0", deposit: "0" });
-
-    const unsub = tx.onStatus((u) => {
-      if (u.status === "submitted") {
-        setBadge(ui.txBadge, "info", "submitted");
-        log(`submitted: ${u.hash}`);
-      } else if (u.status === "executing") {
-        setBadge(ui.txBadge, "warn", "executing");
-        log(`executing: ${u.hash}`);
-      } else {
-        const ok = u.receipt?.ok;
-        setBadge(ui.txBadge, ok === null ? "warn" : ok ? "ok" : "err", ok === null ? "unknown" : u.status);
-        log(`${ok === null ? "unknown" : u.status}: ${u.hash}`);
-        if (ok !== true && u.receipt?.error) log(`error: ${u.receipt.error}`);
-      }
-    });
+    const tx = await c.write(fnName, args, { amount: "0", deposit: "0" });
+    setBadge(ui.txBadge, "info", "submitted");
+    log(`submitted: ${tx.hash}`);
 
     const receipt = await tx.wait({ timeoutMs: 90_000 });
-    unsub?.();
-
-    if (receipt.ok === true) {
+    if (receipt.status === "executed") {
+      setBadge(ui.txBadge, "ok", "executed");
       log(`${fnName}() executed ✅`);
-    } else if (receipt.ok === null) {
-      log(`${fnName}() execution outcome is unknown`);
+    } else if (receipt.status === "failed") {
+      setBadge(ui.txBadge, "err", "failed");
+      log(`${fnName}() failed ❌${receipt.error ? `: ${receipt.error}` : ""}`);
     } else {
-      log(`${fnName}() failed ❌`);
+      setBadge(ui.txBadge, "warn", receipt.status);
+      log(`${fnName}() execution outcome is ${receipt.status}`);
     }
-    if (receipt.ok !== false) await syncCounter();
+    if (receipt.status !== "failed") await syncCounter();
   } catch (e) {
     setBadge(ui.txBadge, "err", "error");
     log(`tx error: ${fmtError(e)}`);
@@ -285,7 +264,7 @@ ui.btnInit.addEventListener("click", async () => {
 
   try {
     // Loads the driver WASM (no node calls)
-    await dusk.ready();
+    await dusk.preloadDrivers();
     log("data-driver loaded ✅");
   } catch (e) {
     log("driver load error: " + fmtError(e));

@@ -9,7 +9,7 @@ Canonical source ownership:
 - Provider API: [dusk-network/wallet docs/provider-api.md](https://github.com/dusk-network/wallet/blob/main/docs/provider-api.md)
 - Security/threat model: [dusk-network/wallet docs/SECURITY.md](https://github.com/dusk-network/wallet/blob/main/docs/SECURITY.md)
 - Runnable SDK fixture: `examples/reference-wallet/`
-- SDK conformance coverage: `src/wallet-implementer.integration.test.ts`
+- SDK conformance coverage: `src/wallet.test.ts` and `src/wallet-inpage.integration.test.ts`
 
 Discovery is event-based:
 
@@ -292,27 +292,8 @@ window.addEventListener(DUSK_REQUEST_PROVIDER_EVENT, announce);
 announce();
 ```
 
-## Conformance Helper
+## Integration Verification
 
-Wallet repositories can run the reusable Connect conformance helper in a
-browser-like test environment:
+Verify your provider directly against `createDuskWallet()` in a browser-like test environment (`jsdom` or `happy-dom`) by announcing via `dusk:announceProvider` and exercising discovery, `connect()`, `getProfiles()`, `getCapabilities()`, `ensureChain()`, `expected` context pinning, `disconnect()`, and provider events (`connect`, `disconnect`, `profilesChanged`, `chainChanged`, `duskNodeChanged`).
 
-```ts
-import { runWalletConformance } from "@dusk/connect/testing";
-
-await runWalletConformance({
-  installWallet(window) {
-    // install your provider into the supplied window
-  },
-  expectedProvider: {
-    rdns: "com.example.wallet",
-  },
-});
-```
-
-The helper checks discovery, profile connection, passive profile reads,
-capabilities, chain switching, and basic provider events. Pass `expectedName`
-to check that Connect keeps your first profile's `name`.
-
-The runnable browser example lives at `examples/reference-wallet/`. The matching
-repository integration test is `src/wallet-implementer.integration.test.ts`.
+See `src/wallet-inpage.integration.test.ts` and `examples/reference-wallet/` for reference harnesses.

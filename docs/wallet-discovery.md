@@ -173,20 +173,16 @@ Initialize provider discovery early (for example, by calling `createDuskWallet()
 before third-party page scripts where practical; this is best-effort load-order
 guidance, not wallet authentication.
 
-Connect stores `selectProvider()` product choices as `{ "version": 1, "rdns": "…" }` under
-`dusk.connect.selectedProvider` (or `providerStorageKey`). A saved product hint
-restores only when exactly one discovered entry matches at selection time.
+Connect stores `selectProvider()` and successful `connect()` product choices as `{ "v": 1, "rdns": "…" }` under
+`dusk.connect.selectedProvider` (or the custom `storageKey` option). A saved product hint
+restores only when exactly one registered entry matches at selection time.
 Additional product matches arriving later do not clear that selection.
-Constructor-supplied `provider`/`providerInfo` ignore stored preferences.
+Direct constructor-supplied `provider` overrides ignore and never overwrite stored preferences.
 Distinct UUIDs sharing an `rdns` remain separate entries, not verified identities.
-Legacy raw-ID preferences still match an existing UUID; values that
-are not valid version-1 product records remain raw IDs, including brace-prefixed
-IDs. The next explicit selection writes the new format. Unmatched legacy IDs
-cannot identify a new session. An unmatched saved preference or current-page
-`preferredProviderId` leaves selection empty until a match arrives or the user
-chooses another instance with `selectProvider(uuid)`; it does not select an
-unrelated lone provider. Without a preference, a lone retained provider can
-still auto-select. `rememberLastUsedProvider: false` disables storage reads and
+Legacy raw-UUID preferences and `{ "version": 1, "rdns": "…" }` records remain readable for backwards compatibility; the next explicit selection writes `{ "v": 1, "rdns": "…" }`. Unmatched saved preferences leave selection empty (`preferredProviderMissing: true`) until a match arrives or the user
+chooses another instance with `selectProvider(uuid)` or `connect({ providerId: uuid })`; it does not silently fall back to an
+unrelated provider. Without a saved preference, a single discovered extension (or a single configured transport when no extension is present) can
+auto-select. Passing `storageKey: null` disables storage reads and
 writes. Legacy non-UUID identifiers remain accepted for interoperability, but
 new wallet implementations must follow the UUIDv4 rule above.
 
@@ -233,9 +229,8 @@ announce();
 import { createDuskWallet } from "@dusk/connect";
 
 const wallet = createDuskWallet();
-await wallet.ready();
 // With multiple entries, use a wallet picker / Connect modal.
-// Pass the user's chosen current-page UUID to selectProvider().
+// Pass the user's chosen current-page UUID to connect({ providerId }).
 if (!wallet.provider) throw new Error("Select a wallet first");
 await wallet.connect();
 ```

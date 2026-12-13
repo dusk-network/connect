@@ -6,7 +6,7 @@
  * allowlists, interactive method allowlist, and HTTPS-only origin/URL policy.
  */
 
-import type { ChainId, DuskProfile } from "../types.js";
+import type { ChainId, DuskProfile, ExpectedContext } from "../types.js";
 
 export const POPUP_PROTOCOL_ID = "dusk.connect.popup" as const;
 export const POPUP_PROTOCOL_VERSION = 1 as const;
@@ -57,10 +57,7 @@ const textEncoder = new TextEncoder();
 
 export type PopupMessageType = "READY" | "REQ" | "RES" | "PING" | "PONG" | "CLOSE";
 
-export type PopupExpectedContext = {
-  chainId?: ChainId;
-  account?: string;
-};
+export type PopupExpectedContext = ExpectedContext;
 
 export type PopupWalletStateHint = {
   authorized?: boolean;
@@ -68,7 +65,7 @@ export type PopupWalletStateHint = {
   chainId?: ChainId | null;
   nodeUrl?: string;
   networkName?: string;
-  profiles?: DuskProfile[];
+  profiles?: readonly DuskProfile[];
 };
 
 export type PopupWireError = {
@@ -146,7 +143,10 @@ export function utf8ByteLength(text: string): number {
 }
 
 /** Validate an exact cross-origin popup origin string (HTTPS only, optional loopback HTTP dev opt-in). */
-export function isAllowedPopupOrigin(origin: unknown, opts: PopupOriginPolicyOptions = {}): origin is string {
+export function isAllowedPopupOrigin(
+  origin: unknown,
+  opts: PopupOriginPolicyOptions = {}
+): origin is string {
   if (typeof origin !== "string" || !origin || origin === "null") return false;
   if (opts.selfOrigin && origin === opts.selfOrigin) return false;
   let parsed: URL;
@@ -157,7 +157,11 @@ export function isAllowedPopupOrigin(origin: unknown, opts: PopupOriginPolicyOpt
   }
   if (parsed.origin !== origin || parsed.username || parsed.password) return false;
   if (parsed.protocol === "https:") return true;
-  return parsed.protocol === "http:" && opts.allowLocalHttp === true && LOCAL_HTTP_HOSTS.has(parsed.hostname);
+  return (
+    parsed.protocol === "http:" &&
+    opts.allowLocalHttp === true &&
+    LOCAL_HTTP_HOSTS.has(parsed.hostname)
+  );
 }
 
 /** Validate and normalize the standalone web wallet's isolated connect document URL (e.g. `/connect.html`). */
@@ -178,7 +182,9 @@ export function resolveWalletConnectUrl(
     throw new TypeError(`Disallowed connectUrl scheme: ${parsed.protocol}`);
   }
   if (parsed.username || parsed.password) throw new TypeError("connectUrl must not contain credentials");
-  if (parsed.search || parsed.hash) throw new TypeError("connectUrl must not include query parameters or fragments");
+  if (parsed.search || parsed.hash) {
+    throw new TypeError("connectUrl must not include query parameters or fragments");
+  }
   if (!parsed.pathname || parsed.pathname === "/") {
     throw new TypeError("connectUrl must point to an isolated connect document path (e.g. /connect.html)");
   }
@@ -271,19 +277,28 @@ export function parsePopupEnvelope(raw: unknown): ParsePopupEnvelopeResult {
   }
   if (typeof clean.boot !== "string" || !HEX_16_RE.test(clean.boot)) return fail("Invalid boot token");
   if (clean.type === "READY") return { ok: true, msg: clean as unknown as PopupReadyMessage };
-  if (typeof clean.sessionId !== "string" || !HEX_16_RE.test(clean.sessionId)) return fail("Invalid sessionId");
+  if (typeof clean.sessionId !== "string" || !HEX_16_RE.test(clean.sessionId)) {
+    return fail("Invalid sessionId");
+  }
 
   if (clean.type === "CLOSE") {
-    if (clean.reason !== undefined && (typeof clean.reason !== "string" || !CLOSE_REASON_RE.test(clean.reason))) {
+    if (
+      clean.reason !== undefined &&
+      (typeof clean.reason !== "string" || !CLOSE_REASON_RE.test(clean.reason))
+    ) {
       return fail("Invalid CLOSE.reason token");
     }
     return { ok: true, msg: clean as unknown as PopupCloseMessage };
   }
 
-  if (typeof clean.requestId !== "string" || !REQUEST_ID_RE.test(clean.requestId)) return fail("Invalid requestId");
+  if (typeof clean.requestId !== "string" || !REQUEST_ID_RE.test(clean.requestId)) {
+    return fail("Invalid requestId");
+  }
 
   if (clean.type === "PING" || clean.type === "PONG") {
-    if (typeof clean.nonce !== "string" || !HEX_16_RE.test(clean.nonce)) return fail(`Invalid ${clean.type}.nonce`);
+    if (typeof clean.nonce !== "string" || !HEX_16_RE.test(clean.nonce)) {
+      return fail(`Invalid ${clean.type}.nonce`);
+    }
     return { ok: true, msg: clean as unknown as PopupPingMessage | PopupPongMessage };
   }
 
@@ -294,9 +309,13 @@ export function parsePopupEnvelope(raw: unknown): ParsePopupEnvelopeResult {
     if (clean.expected !== undefined) {
       if (!isPlainRecord(clean.expected)) return fail("Invalid REQ.expected");
       for (const key of Object.keys(clean.expected)) {
-        if (key !== "chainId" && key !== "account") return fail(`Unexpected REQ.expected field "${key}"`);
+        if (key !== "chainId" && key !== "account") {
+          return fail(`Unexpected REQ.expected field "${key}"`);
+        }
         const val = clean.expected[key];
-        if (val !== undefined && typeof val !== "string") return fail(`Invalid REQ.expected.${key}`);
+        if (val !== undefined && typeof val !== "string") {
+          return fail(`Invalid REQ.expected.${key}`);
+        }
       }
     }
     return { ok: true, msg: clean as unknown as PopupReqMessage };
@@ -306,7 +325,9 @@ export function parsePopupEnvelope(raw: unknown): ParsePopupEnvelopeResult {
   if (typeof clean.ok !== "boolean") return fail("Missing RES.ok boolean");
   if (clean.state !== undefined && !isPlainRecord(clean.state)) return fail("Invalid RES.state");
   if (clean.ok) {
-    if (!Object.hasOwn(clean, "result")) return fail("Successful RES must include result");
+    if (!Object.prototype.hasOwnProperty.call(clean, "result")) {
+      return fail("Successful RES must include result");
+    }
     if (clean.error !== undefined) return fail("Successful RES must not include error");
   } else {
     if (clean.result !== undefined) return fail("Failed RES must not include result");

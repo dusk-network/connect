@@ -1,4 +1,9 @@
-import type { DuskProvider, DuskProviderDetail, DuskProviderInfo, DuskProviderTransport } from "./types.js";
+import type {
+  DuskProvider,
+  DuskProviderDetail,
+  DuskProviderInfo,
+  DuskProviderTransport,
+} from "./types.js";
 
 /** Window event name dApps dispatch to request Dusk provider announcements. */
 export const DUSK_REQUEST_PROVIDER_EVENT = "dusk:requestProvider";
@@ -6,13 +11,10 @@ export const DUSK_REQUEST_PROVIDER_EVENT = "dusk:requestProvider";
 /** Window event name wallets dispatch to announce a Dusk provider. */
 export const DUSK_ANNOUNCE_PROVIDER_EVENT = "dusk:announceProvider";
 
-/** Default localStorage key for remembering the selected wallet provider. */
+/** Default `localStorage` key used to persist the user's selected wallet preference. */
 export const DUSK_SELECTED_PROVIDER_STORAGE_KEY = "dusk.connect.selectedProvider";
 
-/** Provider info fields required by Dusk provider discovery. */
-export const DUSK_PROVIDER_INFO_FIELDS = ["uuid", "name", "icon", "rdns"] as const;
-
-/** Valid transport categories accepted on {@link DuskProviderInfo.transport}. */
+/** Recognized transport categories for {@link DuskProviderInfo.transport}. */
 export const DUSK_PROVIDER_TRANSPORTS: readonly DuskProviderTransport[] = Object.freeze([
   "extension",
   "web",
@@ -22,141 +24,120 @@ export const DUSK_PROVIDER_TRANSPORTS: readonly DuskProviderTransport[] = Object
 
 const TRANSPORT_SET: ReadonlySet<string> = new Set(DUSK_PROVIDER_TRANSPORTS);
 
-/** Return true when a value is a recognized {@link DuskProviderTransport}. */
+/** Return true when `value` is a recognized {@link DuskProviderTransport}. */
 export function isDuskProviderTransport(value: unknown): value is DuskProviderTransport {
   return typeof value === "string" && TRANSPORT_SET.has(value);
 }
 
-/** Options for a single provider-discovery request cycle. */
+/** Options for a single provider discovery collection window. */
 export type RequestDuskProvidersOptions = {
-  /** How long to collect announcement events after dispatching the request event. Default: 40ms. */
+  /** Milliseconds to wait for announcement events. Default: 40ms. */
   timeoutMs?: number;
-  /** Abort the request early. */
   signal?: AbortSignal;
 };
 
-/** Options for waiting until one or more providers are discovered. */
-export type WaitForDuskProvidersOptions = {
-  /** Max total wait time. Default: 2000ms. */
-  timeoutMs?: number;
-  /** Retry cadence. Default: 50ms. */
-  intervalMs?: number;
-};
-
-/** Callback invoked for each valid Dusk provider announcement. */
+/** Callback invoked for each valid announced provider. */
 export type DuskProviderDiscoveryListener = (detail: DuskProviderDetail) => void;
 
-function trim(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
-}
+const trim = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 
-function cloneInfo(info: DuskProviderInfo): DuskProviderInfo {
-  const transport = isDuskProviderTransport(info.transport) ? info.transport : undefined;
-  return {
-    uuid: info.uuid,
-    name: info.name,
-    icon: info.icon,
-    rdns: info.rdns,
-    ...(transport ? { transport } : {}),
-  };
-}
-
-/** @internal Shared registration for collectors and the wallet wrapper. */
-export function registerDiscoveredProvider(providers: Map<string, DuskProviderDetail>, detail: DuskProviderDetail): boolean {
-  // First received wins, including metadata. This is continuity, not authentication.
-  if (providers.has(detail.info.uuid)) return false;
-  providers.set(detail.info.uuid, {
-    info: cloneInfo(detail.info),
-    provider: detail.provider,
-  });
-  return true;
-}
-
-/** Return true when a value satisfies the Dusk injected-provider shape. */
-export function isDuskProvider(value: any): value is DuskProvider {
+/** Return true when `value` implements the minimal {@link DuskProvider} interface. */
+export function isDuskProvider(value: unknown): value is DuskProvider {
+  if (!value || typeof value !== "object") return false;
+  const p = value as Record<string, unknown>;
   return (
-    value &&
-    typeof value === "object" &&
-    (value as any).isDusk === true &&
-    typeof (value as any).request === "function" &&
-    typeof (value as any).on === "function" &&
-    typeof (value as any).off === "function"
+    p.isDusk === true &&
+    typeof p.request === "function" &&
+    typeof p.on === "function" &&
+    typeof p.off === "function"
   );
 }
 
-/** Return true when a value contains valid Dusk provider metadata. */
-export function isDuskProviderInfo(value: any): value is DuskProviderInfo {
+/** Return true when `value` has required Dusk provider metadata fields. */
+export function isDuskProviderInfo(value: unknown): value is Omit<DuskProviderInfo, "transport"> & {
+  transport?: DuskProviderTransport;
+} {
+  if (!value || typeof value !== "object") return false;
+  const info = value as Record<string, unknown>;
   return (
-    value &&
-    typeof value === "object" &&
-    trim((value as any).uuid).length > 0 &&
-    trim((value as any).name).length > 0 &&
-    typeof (value as any).icon === "string" &&
-    trim((value as any).rdns).length > 0
+    trim(info.uuid).length > 0 &&
+    trim(info.name).length > 0 &&
+    typeof info.icon === "string" &&
+    trim(info.rdns).length > 0
   );
 }
 
-/** Return true when a discovery payload pairs provider metadata with a provider. */
-export function isDuskProviderDetail(value: any): value is DuskProviderDetail {
-  return (
-    value &&
-    typeof value === "object" &&
-    isDuskProviderInfo((value as any).info) &&
-    isDuskProvider((value as any).provider)
-  );
+/** Return true when `value` pairs valid metadata with a {@link DuskProvider}. */
+export function isDuskProviderDetail(value: unknown): value is DuskProviderDetail {
+  if (!value || typeof value !== "object") return false;
+  const d = value as Record<string, unknown>;
+  return isDuskProviderInfo(d.info) && isDuskProvider(d.provider);
 }
 
-/** Normalize announcement metadata; discard caller-supplied conflict flags. */
-export function normalizeDuskProviderInfo(info: DuskProviderInfo): DuskProviderInfo {
-  const transport = isDuskProviderTransport((info as any).transport) ? (info as any).transport : undefined;
-  return {
+/** Normalize provider metadata into a frozen {@link DuskProviderInfo}. */
+export function normalizeDuskProviderInfo(
+  info: Omit<DuskProviderInfo, "transport"> & { transport?: DuskProviderTransport },
+  fallbackTransport: DuskProviderTransport = "extension"
+): DuskProviderInfo {
+  const transport = isDuskProviderTransport(info.transport) ? info.transport : fallbackTransport;
+  return Object.freeze({
     uuid: trim(info.uuid),
     name: trim(info.name),
     icon: String(info.icon ?? ""),
     rdns: trim(info.rdns).toLowerCase(),
-    ...(transport ? { transport } : {}),
-  };
-}
-
-/** Normalize a full provider discovery payload. */
-export function normalizeDuskProviderDetail(detail: DuskProviderDetail): DuskProviderDetail {
-  return {
-    info: normalizeDuskProviderInfo(detail.info),
-    provider: detail.provider,
-  };
-}
-
-/** Create a provider-announcement event for wallet implementations. */
-export function makeDuskAnnounceProviderEvent(detail: DuskProviderDetail): CustomEvent<DuskProviderDetail> {
-  return new CustomEvent<DuskProviderDetail>(DUSK_ANNOUNCE_PROVIDER_EVENT, {
-    detail: normalizeDuskProviderDetail(detail),
+    transport,
   });
 }
 
-/** Create a provider-request event for dApps. */
-export function makeDuskRequestProviderEvent(): Event {
-  return new Event(DUSK_REQUEST_PROVIDER_EVENT);
+/** Normalize a full provider discovery payload. */
+export function normalizeDuskProviderDetail(
+  detail: {
+    info: Omit<DuskProviderInfo, "transport"> & { transport?: DuskProviderTransport };
+    provider: DuskProvider;
+  },
+  fallbackTransport: DuskProviderTransport = "extension"
+): DuskProviderDetail {
+  return Object.freeze({
+    info: normalizeDuskProviderInfo(detail.info, fallbackTransport),
+    provider: detail.provider,
+  });
 }
 
-/** Announce a wallet provider on `window`. */
-export function announceDuskProvider(detail: DuskProviderDetail): void {
+/**
+ * Untrusted window announcements always receive `transport: "extension"`.
+ * Extensions cannot spoof `"web"`, `"mobile"`, or `"custom"` transports.
+ */
+function sanitizeAnnouncedDetail(detail: DuskProviderDetail): DuskProviderDetail {
+  return Object.freeze({
+    info: Object.freeze({
+      uuid: trim(detail.info.uuid),
+      name: trim(detail.info.name),
+      icon: String(detail.info.icon ?? ""),
+      rdns: trim(detail.info.rdns).toLowerCase(),
+      transport: "extension" as const,
+    }),
+    provider: detail.provider,
+  });
+}
+
+/** Announce a browser-extension wallet provider on `window`. */
+export function announceDuskProvider(detail: {
+  info: Omit<DuskProviderInfo, "transport"> & { transport?: DuskProviderTransport };
+  provider: DuskProvider;
+}): void {
   if (typeof window === "undefined") return;
-  window.dispatchEvent(makeDuskAnnounceProviderEvent(detail));
+  window.dispatchEvent(
+    new CustomEvent<DuskProviderDetail>(DUSK_ANNOUNCE_PROVIDER_EVENT, {
+      detail: normalizeDuskProviderDetail(detail, "extension"),
+    })
+  );
 }
 
-/** Strip non-extension transport claims from untrusted window announcements. */
-function normalizeAnnouncedDetail(detail: DuskProviderDetail): DuskProviderDetail {
-  const normalized = normalizeDuskProviderDetail(detail);
-  if (normalized.info.transport && normalized.info.transport !== "extension") {
-    delete normalized.info.transport;
-  }
-  return normalized;
-}
-
-/** Request currently available Dusk providers and collect their announcements. */
-export function requestDuskProviders(opts: RequestDuskProvidersOptions = {}): Promise<DuskProviderDetail[]> {
+/** Request available Dusk extension providers and collect their announcements. */
+export function requestDuskProviders(
+  opts: RequestDuskProvidersOptions = {}
+): Promise<DuskProviderDetail[]> {
   if (typeof window === "undefined") return Promise.resolve([]);
-
   const timeoutMs = Math.max(0, opts.timeoutMs ?? 40);
 
   return new Promise((resolve) => {
@@ -167,19 +148,14 @@ export function requestDuskProviders(opts: RequestDuskProvidersOptions = {}): Pr
       window.removeEventListener(DUSK_ANNOUNCE_PROVIDER_EVENT, onAnnounce as EventListener);
       if (timer) window.clearTimeout(timer);
       opts.signal?.removeEventListener("abort", finish);
-      resolve(
-        [...byId.values()]
-          .map((detail) => ({ info: cloneInfo(detail.info), provider: detail.provider }))
-          .sort((a, b) => a.info.name.localeCompare(b.info.name))
-      );
+      resolve([...byId.values()].sort((a, b) => a.info.name.localeCompare(b.info.name)));
     };
 
     const onAnnounce = (event: Event) => {
       const detail = (event as CustomEvent<unknown>).detail;
       if (!isDuskProviderDetail(detail)) return;
-      const normalized = normalizeAnnouncedDetail(detail);
-      if (!normalized.info.uuid) return;
-      registerDiscoveredProvider(byId, normalized);
+      const sanitized = sanitizeAnnouncedDetail(detail);
+      if (!byId.has(sanitized.info.uuid)) byId.set(sanitized.info.uuid, sanitized);
     };
 
     if (opts.signal?.aborted) {
@@ -189,39 +165,17 @@ export function requestDuskProviders(opts: RequestDuskProvidersOptions = {}): Pr
 
     window.addEventListener(DUSK_ANNOUNCE_PROVIDER_EVENT, onAnnounce as EventListener);
     opts.signal?.addEventListener("abort", finish, { once: true });
-    window.dispatchEvent(makeDuskRequestProviderEvent());
+    window.dispatchEvent(new Event(DUSK_REQUEST_PROVIDER_EVENT));
 
     if (timeoutMs === 0) {
       queueMicrotask(finish);
       return;
     }
-
     timer = window.setTimeout(finish, timeoutMs);
   });
 }
 
-/** Poll discovery until providers are found or the timeout expires. */
-export async function waitForDuskProviders(
-  opts: WaitForDuskProvidersOptions = {}
-): Promise<DuskProviderDetail[]> {
-  const timeoutMs = opts.timeoutMs ?? 2_000;
-  const intervalMs = opts.intervalMs ?? 50;
-
-  const immediate = await requestDuskProviders({ timeoutMs: 0 });
-  if (immediate.length || typeof window === "undefined" || timeoutMs <= 0) return immediate;
-
-  const started = Date.now();
-
-  for (;;) {
-    const remaining = timeoutMs - (Date.now() - started);
-    if (remaining <= 0) return [];
-
-    const details = await requestDuskProviders({ timeoutMs: Math.min(intervalMs, remaining) });
-    if (details.length) return details;
-  }
-}
-
-/** Subscribe to future Dusk provider announcements. */
+/** Subscribe to future Dusk extension provider announcements on `window`. */
 export function subscribeDuskProviders(
   listener: DuskProviderDiscoveryListener,
   options: { requestOnStart?: boolean } = {}
@@ -231,13 +185,12 @@ export function subscribeDuskProviders(
   const onAnnounce = (event: Event) => {
     const detail = (event as CustomEvent<unknown>).detail;
     if (!isDuskProviderDetail(detail)) return;
-    listener(normalizeAnnouncedDetail(detail));
+    listener(sanitizeAnnouncedDetail(detail));
   };
 
   window.addEventListener(DUSK_ANNOUNCE_PROVIDER_EVENT, onAnnounce as EventListener);
-
   if (options.requestOnStart !== false) {
-    window.dispatchEvent(makeDuskRequestProviderEvent());
+    window.dispatchEvent(new Event(DUSK_REQUEST_PROVIDER_EVENT));
   }
 
   return () => {

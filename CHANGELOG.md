@@ -5,19 +5,41 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.0] - 2026-12-13
+
+### Breaking Changes
+
+- **Discriminated `DuskSession` state model:** Replaced flat boolean-soup `DuskWalletState` fields (`installed`, `authorized`, `accounts`, `profiles`, `selectedProfile`, `selectedAddress`, `chainId`, `node`, `providerId`, `providerInfo`, `availableProviders`, `lastUpdated`) and all five public epoch getters (`selectionEpoch`, `sessionEpoch`, `profilesEpoch`, `networkEpoch`, `networkSwitchEpoch`, `initializing`) with a 6-field immutable `DuskWalletState` (`ready`, `providers`, `selectedProvider`, `preferredProviderMissing`, `session`, `capabilities`) where `session` is `"disconnected" | "locked" | "connected"`.
+- **Streamlined `DuskWallet` methods & options:**
+  - Renamed `switchChain` to `switchNetwork`.
+  - Removed `ready()`, `sendTransfer()`, and `sendContractCall()` (use `sendTransaction({ kind: "transfer" | "contract_call", ... })`).
+  - Replaced `rememberLastUsedProvider` and `providerStorageKey` with `storageKey?: string | null` (pass `null` to disable persistence).
+  - Removed `ConnectOptions.reason` and `ConnectOptions.label`.
+  - Changed `requestShieldedAddress()` to return a structured `ShieldedAddressResult` (`{ address, account, profileId, chainId? }`) instead of a bare string.
+- **Single semantic `DuskError`:** Replaced 12 `DuskWallet*Error` subclasses with one `DuskError` carrying a discriminated `reason: DuskErrorReason`, optional `code`, `data`, and `cause`, plus `isDuskError(err, reason?)` (walks up to 4 `cause` hops) and `toDuskError(err)`.
+- **Unified multi-transport `providers`:** Removed `DuskWalletOptions.fallbackProvider`. Register non-extension transports (such as Dusk Web Wallet popup or mobile relay) through `DuskWalletOptions.providers`; untrusted window announcements are always tagged `transport: "extension"`.
+- **Lean 3-entrypoint zero-dependency package:** Removed `./typed-data`, `./bls`, `./testing`, `src/standards/*`, `src/ensureChain.ts`, and the mandatory `@dusk/typed-data` dependency. Use `@dusk/typed-data` directly when verifying signatures. Entrypoints are now `@dusk/connect`, `@dusk/connect/popup`, and `@dusk/connect/ui`.
+- **Direct `createDuskContract` & immutable `createDuskApp`:** Replaced `Proxy`-based `contract.call.*`/`contract.tx.*`/`contract.write.*` and `JsonText` with direct `read(fn, args, opts)`, `prepare(fn, args, opts)`, and `write(fn, args, opts)` (bare `bigint` JSON serialization), an immutable app-owned `node`, and discriminated `TxReceipt` (`executed | failed | unrecognized | timeout | unavailable`).
+- **Side-effect-free UI (`@dusk/connect/ui`):** `<dusk-connect-button>` is no longer registered automatically on import — call `defineDuskConnectButton()` explicitly (making `"sideEffects": false` truthful). Removed hardcoded third-party wallet store/icon URLs in favor of injectable `installTargets`.
 
 ### Added
 
-- Added `DuskWalletOptions.providers` so dApps can register first-class non-extension wallet transports (such as standalone Dusk Web Wallet or a future mobile relay/QR provider) alongside discovered browser extensions, listed immediately from construction and ordered deterministically (`extension` → `web` → `mobile` → `custom`).
-- Added `DuskProviderTransport`, `DUSK_PROVIDER_TRANSPORTS`, `isDuskProviderTransport`, optional `DuskProviderInfo.transport`, optional `DuskProvider.isBusy`, and optional `DuskWalletState.preferredProviderMissing`.
-- Added `DuskWallet.prepareProviderGesture(providerId?, options?)` to synchronously prepare trusted configured/fallback/explicit gesture-gated providers inside click/tap handlers without invoking methods on untrusted announced extensions.
-- Added returning-extension continuity when `providers` is configured alongside a single browser extension and no saved preference exists (reconnecting unlocked and locked authorized extensions via a bounded `dusk_profiles` probe, without duplicating profile reads or violating `autoRefresh: false`).
+- Atomic provisional `wallet.connect({ providerId, shieldedReceiveAddress, keepOpenForFlow })` and `wallet.requestShieldedAddress({ providerId, keepOpenForFlow })` selecting and preparing gesture-gated transports in one synchronous click without disturbing an already-connected wallet or persisting preference on cancel/reject, plus `wallet.prepareProviderGesture(providerId?, opts?)`.
+- Optional `DuskWalletOptions.autoDiscover?: boolean` (default `true`) so frameworks such as React StrictMode can defer window discovery listener attachment until effect mount via `discoverProviders()`.
+- Built-in `wallet.ensureChain(target)` confirming that the wallet actually switched before returning (including `nodeUrl` hydration via `dusk_getCapabilities` for providers without a synchronous `node` getter), throwing `DuskError("network_changed")` otherwise.
+- Native `expected?: ExpectedContext` (`{ chainId?, account? }`) on `sendTransaction`, `signMessage`, `signTypedData`, `signAuth`, and `request(...)` — verified locally before dispatch and forwarded to both extension and Web Wallet providers.
+- Built-in Dusk node read fallback (`node.getPublicBalance`, `node.getGasPrice`, lossless u64 JSON parsing rejecting decimals, scientific notation, overflow, and duplicate top-level keys) on `DuskWallet` (`nodeUrl`, `expectedChainId`) when a transport such as Web Wallet omits `dusk_getPublicBalance` or `dusk_estimateGas` (including via `wallet.request(...)`).
+- Self-evicting `createDriverCache()` so failed WASM fetches never poison contract reads.
 
-### Changed
+### Fixed
 
-- Deprecated `DuskWalletOptions.fallbackProvider` in favor of `DuskWalletOptions.providers` (kept backwards-compatible when `providers` is omitted; ignored when valid `providers` are configured).
-- Made `DuskWallet.selectProvider()` notify subscribers immediately when switching providers and updated the Connect modal to show transport badges (`Installed` / `Web` / `Mobile` / `Available`) and disable the primary action while a provider switch is refreshing.
+- Attached the Web Wallet popup `window` `"message"` listener only while a popup session is active (detaching on teardown/destroy), eliminating React StrictMode listener leaks.
+- Fixed uppercase hex 32-byte contract IDs being rejected by `normalizeContractId`.
+- Fixed `wallet.disconnect()` clearing session state when the provider resolves to `false`.
+- Fixed stale `wallet.getProfiles()` replies overwriting newer `profilesChanged` events.
+- Fixed mutable shared state snapshots and subscriber list mutations during `_notify()`.
+- Fixed transient 503 WASM fetch failures permanently poisoning cached preset contracts.
+- Validated `.dusk` names in Web Wallet popup `RES.state.profiles` via the shared canonical normalizer.
 
 ## [0.4.1] - 2026-12-09
 

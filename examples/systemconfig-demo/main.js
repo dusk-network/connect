@@ -3,8 +3,8 @@
  * ------------------------------------------------------------
  * - Uses Dusk wallet discovery + explicit provider selection
  * - Uses createDuskApp() + a local WASM data-driver for encode/decode
- * - Reads via contract.call.*
- * - Writes via contract.write.* with tx.onStatus + tx.wait
+ * - Reads via contract.read(...)
+ * - Writes via contract.write(...) with tx.wait(...)
  *
  * IMPORTANT: reads are NOT polled. Click Refresh to query the node.
  *
@@ -14,7 +14,7 @@
  */
 
 import { defineDuskConnectButton } from "../../dist/ui.js";
-import { createDuskApp, DUSK_CHAIN_PRESETS } from "../../dist/index.js";
+import { createDuskApp } from "../../dist/index.js";
 
 defineDuskConnectButton();
 
@@ -43,12 +43,12 @@ function normalizeNetwork(net) {
 function chainIdForNetwork(net) {
   switch (net) {
     case "mainnet":
-      return DUSK_CHAIN_PRESETS.mainnet;
+      return "dusk:1";
     case "devnet":
-      return DUSK_CHAIN_PRESETS.devnet;
+      return "dusk:3";
     case "testnet":
     default:
-      return DUSK_CHAIN_PRESETS.testnet;
+      return "dusk:2";
   }
 }
 
@@ -167,48 +167,12 @@ const cfg = {
 
 const dusk = createDuskApp({
   nodeUrl: cfg.nodeUrl,
-  chain: { chainId: chainIdForNetwork(cfg.network) },
-  autoConnect: true,
   contracts: {
     sys: {
-      name: "SystemConfig",
       contractId: cfg.contractId,
       driverUrl: cfg.driverUrl,
-      methodSigs: {
-        // common reads
-        paused: "paused()",
-        gas_limit: "gas_limit()",
-        basefee_scalar: "basefee_scalar()",
-        blobbasefee_scalar: "blobbasefee_scalar()",
-        owner: "owner()",
-        version: "version()",
-
-        // additional reads
-        l2_chain_id: "l2_chain_id()",
-        batch_inbox: "batch_inbox()",
-        unsafe_block_signer: "unsafe_block_signer()",
-        batcher_hash: "batcher_hash()",
-        minimum_gas_limit: "minimum_gas_limit()",
-        maximum_gas_limit: "maximum_gas_limit()",
-        min_base_fee: "min_base_fee()",
-        eip1559_denominator: "eip1559_denominator()",
-        eip1559_elasticity: "eip1559_elasticity()",
-        operator_fee_scalar: "operator_fee_scalar()",
-        operator_fee_constant: "operator_fee_constant()",
-        da_footprint_gas_scalar: "da_footprint_gas_scalar()",
-        guardian: "guardian()",
-        superchain_config: "superchain_config()",
-        is_custom_gas_token: "is_custom_gas_token()",
-        resource_config: "resource_config()",
-        get_addresses: "get_addresses()",
-
-        // writes
-        set_gas_limit: "set_gas_limit(u64)",
-        set_gas_config_ecotone: "set_gas_config_ecotone((u32,u32))",
-        set_batcher_hash_address: "set_batcher_hash_address(address)",
-        set_unsafe_block_signer: "set_unsafe_block_signer(address)",
-        set_feature: "set_feature((bytes32,bool))",
-      },
+      chain: { chainId: chainIdForNetwork(cfg.network) },
+      defaultWrite: { autoConnect: true },
     },
   },
 });
@@ -344,21 +308,21 @@ async function syncLight() {
   setBadge(ui.syncBadge, "info", "loading");
 
   // Keep this list small to avoid triggering nodes with many queries.
-  const paused = await readOne("paused", () => c.call.paused(undefined, { signal }));
+  const paused = await readOne("paused", () => c.read("paused", undefined, { signal }));
   await sleep(60);
-  const gasLimit = await readOne("gas_limit", () => c.call.gas_limit(undefined, { signal }));
+  const gasLimit = await readOne("gas_limit", () => c.read("gas_limit", undefined, { signal }));
   await sleep(60);
   const basefeeScalar = await readOne("basefee_scalar", () =>
-    c.call.basefee_scalar(undefined, { signal })
+    c.read("basefee_scalar", undefined, { signal })
   );
   await sleep(60);
   const blobScalar = await readOne("blobbasefee_scalar", () =>
-    c.call.blobbasefee_scalar(undefined, { signal })
+    c.read("blobbasefee_scalar", undefined, { signal })
   );
   await sleep(60);
-  const owner = await readOne("owner", () => c.call.owner(undefined, { signal }));
+  const owner = await readOne("owner", () => c.read("owner", undefined, { signal }));
   await sleep(60);
-  const version = await readOne("version", () => c.call.version(undefined, { signal }));
+  const version = await readOne("version", () => c.read("version", undefined, { signal }));
 
   ui.vPaused.textContent = paused.ok ? String(paused.value) : "—";
   ui.vGasLimit.textContent = gasLimit.ok ? fmtU64(gasLimit.value) : "—";
@@ -391,83 +355,83 @@ async function syncFull() {
   setBadge(ui.syncBadge, "info", "loading (full)");
 
   // Full sync: still sequential, but does more calls. Use sparingly.
-  const paused = await readOne("paused", () => c.call.paused(undefined, { signal }));
+  const paused = await readOne("paused", () => c.read("paused", undefined, { signal }));
   await sleep(60);
-  const gasLimit = await readOne("gas_limit", () => c.call.gas_limit(undefined, { signal }));
+  const gasLimit = await readOne("gas_limit", () => c.read("gas_limit", undefined, { signal }));
   await sleep(60);
   const basefeeScalar = await readOne("basefee_scalar", () =>
-    c.call.basefee_scalar(undefined, { signal })
+    c.read("basefee_scalar", undefined, { signal })
   );
   await sleep(60);
   const blobScalar = await readOne("blobbasefee_scalar", () =>
-    c.call.blobbasefee_scalar(undefined, { signal })
+    c.read("blobbasefee_scalar", undefined, { signal })
   );
   await sleep(60);
-  const owner = await readOne("owner", () => c.call.owner(undefined, { signal }));
+  const owner = await readOne("owner", () => c.read("owner", undefined, { signal }));
   await sleep(60);
-  const version = await readOne("version", () => c.call.version(undefined, { signal }));
+  const version = await readOne("version", () => c.read("version", undefined, { signal }));
   await sleep(60);
 
-  const l2ChainId = await readOne("l2_chain_id", () => c.call.l2_chain_id(undefined, { signal }));
+  const l2ChainId = await readOne("l2_chain_id", () => c.read("l2_chain_id", undefined, { signal }));
   await sleep(60);
-  const batchInbox = await readOne("batch_inbox", () => c.call.batch_inbox(undefined, { signal }));
+  const batchInbox = await readOne("batch_inbox", () => c.read("batch_inbox", undefined, { signal }));
   await sleep(60);
   const unsafeSigner = await readOne("unsafe_block_signer", () =>
-    c.call.unsafe_block_signer(undefined, { signal })
+    c.read("unsafe_block_signer", undefined, { signal })
   );
   await sleep(60);
-  const batcherHash = await readOne("batcher_hash", () => c.call.batcher_hash(undefined, { signal }));
+  const batcherHash = await readOne("batcher_hash", () => c.read("batcher_hash", undefined, { signal }));
   await sleep(60);
 
   const minGas = await readOne("minimum_gas_limit", () =>
-    c.call.minimum_gas_limit(undefined, { signal })
+    c.read("minimum_gas_limit", undefined, { signal })
   );
   await sleep(60);
   const maxGas = await readOne("maximum_gas_limit", () =>
-    c.call.maximum_gas_limit(undefined, { signal })
+    c.read("maximum_gas_limit", undefined, { signal })
   );
   await sleep(60);
-  const minBaseFee = await readOne("min_base_fee", () => c.call.min_base_fee(undefined, { signal }));
+  const minBaseFee = await readOne("min_base_fee", () => c.read("min_base_fee", undefined, { signal }));
   await sleep(60);
 
   const eipDenom = await readOne("eip1559_denominator", () =>
-    c.call.eip1559_denominator(undefined, { signal })
+    c.read("eip1559_denominator", undefined, { signal })
   );
   await sleep(60);
   const eipElast = await readOne("eip1559_elasticity", () =>
-    c.call.eip1559_elasticity(undefined, { signal })
+    c.read("eip1559_elasticity", undefined, { signal })
   );
   await sleep(60);
   const opFeeScalar = await readOne("operator_fee_scalar", () =>
-    c.call.operator_fee_scalar(undefined, { signal })
+    c.read("operator_fee_scalar", undefined, { signal })
   );
   await sleep(60);
   const opFeeConst = await readOne("operator_fee_constant", () =>
-    c.call.operator_fee_constant(undefined, { signal })
+    c.read("operator_fee_constant", undefined, { signal })
   );
   await sleep(60);
   const daScalar = await readOne("da_footprint_gas_scalar", () =>
-    c.call.da_footprint_gas_scalar(undefined, { signal })
+    c.read("da_footprint_gas_scalar", undefined, { signal })
   );
   await sleep(60);
 
-  const guardian = await readOne("guardian", () => c.call.guardian(undefined, { signal }));
+  const guardian = await readOne("guardian", () => c.read("guardian", undefined, { signal }));
   await sleep(60);
   const superchain = await readOne("superchain_config", () =>
-    c.call.superchain_config(undefined, { signal })
+    c.read("superchain_config", undefined, { signal })
   );
   await sleep(60);
   const customGas = await readOne("is_custom_gas_token", () =>
-    c.call.is_custom_gas_token(undefined, { signal })
+    c.read("is_custom_gas_token", undefined, { signal })
   );
   await sleep(60);
 
   const resource = await readOne("resource_config", () =>
-    c.call.resource_config(undefined, { signal })
+    c.read("resource_config", undefined, { signal })
   );
   await sleep(60);
   const addresses = await readOne("get_addresses", () =>
-    c.call.get_addresses(undefined, { signal })
+    c.read("get_addresses", undefined, { signal })
   );
 
   // Top panel
@@ -526,37 +490,22 @@ async function sendTx(fnName, args) {
 
   try {
     /** @type {import("@dusk/connect").TxHandle} */
-    const tx =
-      args === undefined
-        ? await c.write[fnName](undefined, { amount: "0", deposit: "0" })
-        : await c.write[fnName](args, { amount: "0", deposit: "0" });
-
-    const unsub = tx.onStatus((u) => {
-      if (u.status === "submitted") {
-        setBadge(ui.txBadge, "info", "submitted");
-        log(`submitted: ${u.hash}`);
-      } else if (u.status === "executing") {
-        setBadge(ui.txBadge, "warn", "executing");
-        log(`executing: ${u.hash}`);
-      } else {
-        const ok = u.receipt?.ok;
-        setBadge(ui.txBadge, ok === null ? "warn" : ok ? "ok" : "err", ok === null ? "unknown" : u.status);
-        log(`${ok === null ? "unknown" : u.status}: ${u.hash}`);
-        if (ok !== true && u.receipt?.error) log(`error: ${u.receipt.error}`);
-      }
-    });
+    const tx = await c.write(fnName, args, { amount: "0", deposit: "0" });
+    setBadge(ui.txBadge, "info", "submitted");
+    log(`submitted: ${tx.hash}`);
 
     const receipt = await tx.wait({ timeoutMs: 90_000 });
-    unsub?.();
-
-    if (receipt.ok === true) {
+    if (receipt.status === "executed") {
+      setBadge(ui.txBadge, "ok", "executed");
       log("executed ✅");
-    } else if (receipt.ok === null) {
-      log("execution outcome is unknown");
+    } else if (receipt.status === "failed") {
+      setBadge(ui.txBadge, "err", "failed");
+      log(`tx failed ❌${receipt.error ? `: ${receipt.error}` : ""}`);
     } else {
-      log("tx failed ❌");
+      setBadge(ui.txBadge, "warn", receipt.status);
+      log(`execution outcome is ${receipt.status}`);
     }
-    if (receipt.ok !== false) await syncLight();
+    if (receipt.status !== "failed") await syncLight();
   } catch (e) {
     setBadge(ui.txBadge, "err", "error");
     log(`tx error: ${fmtError(e)}`);
@@ -642,7 +591,7 @@ ui.btnSetFeature.addEventListener("click", async () => {
 
   try {
     // Loads the driver WASM (no node calls)
-    await dusk.ready();
+    await dusk.preloadDrivers();
   } catch (e) {
     log("driver load error: " + fmtError(e));
     setBadge(ui.txBadge, "err", "driver error");

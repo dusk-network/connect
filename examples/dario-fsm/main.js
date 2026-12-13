@@ -1,5 +1,5 @@
 import { defineDuskConnectButton } from "../../dist/ui.js";
-import { createDuskApp, DUSK_CHAIN_PRESETS } from "../../dist/index.js";
+import { createDuskApp } from "../../dist/index.js";
 
 defineDuskConnectButton();
 
@@ -36,18 +36,12 @@ const ACTION_META = {
 
 const dusk = createDuskApp({
   nodeUrl: DEFAULT_TESTNET_NODE,
-  chain: { chainId: DUSK_CHAIN_PRESETS.testnet },
-  autoConnect: true,
   contracts: {
     dario: {
       contractId: CONTRACT_ID,
       driverUrl: DRIVER_URL,
-      name: "Dario FSM",
-      methodSigs: {
-        current_state: "current_state()",
-        revive_count: "revive_count()",
-        handle_event: "handle_event(u32)",
-      },
+      chain: { chainId: "dusk:2" },
+      defaultWrite: { autoConnect: true },
     },
   },
 });
@@ -107,7 +101,7 @@ function setText(node, text) {
 
 function render() {
   const dead = isDead(model.state);
-  const authorized = wallet.state.authorized;
+  const authorized = wallet.state.session.status === "connected";
 
   // Stage state for CSS ambience.
   if (elStage) elStage.dataset.state = String(model.state ?? 0);
@@ -197,8 +191,8 @@ async function sync() {
     try {
       const before = model.state;
       const [st, rv] = await Promise.all([
-        dario.call.current_state(),
-        dario.call.revive_count(),
+        dario.read("current_state"),
+        dario.read("revive_count"),
       ]);
 
       model.state = Number(st);
@@ -257,7 +251,7 @@ async function sendEvent(ev) {
   model.lastAction = ev;
 
   // If user isn't connected yet, prompt.
-  if (!wallet.state.authorized) {
+  if (wallet.state.session.status !== "connected") {
     try {
       await wallet.connect();
     } catch {
@@ -275,27 +269,12 @@ async function sendEvent(ev) {
     // The wallet resolves once the tx is **submitted** to the node.
     // For a game-y UX we want to keep the loading overlay until the
     // transaction is actually **executed** in an accepted block.
-    const tx = await dario.write.handle_event(ev, { amount: "0", deposit: "0" });
+    const tx = await dario.write("handle_event", ev, { amount: "0", deposit: "0" });
+    model.pendingPhase = "submitted";
+    render();
 
-    // Track tx lifecycle via the SDK (submitted -> executing -> executed/failed/timeout)
-    const unsubscribe = tx.onStatus((u) => {
-      if (u.status === "submitted") model.pendingPhase = "submitted";
-      if (u.status === "executing") model.pendingPhase = "executing";
-      if ((u.status === "failed" || u.status === "timeout") && u.receipt?.error) {
-        model.error = u.receipt.error;
-      }
-      render();
-    });
-
-    // Wait until the tx is executed (best-effort) then sync.
-    let receipt;
-    try {
-      receipt = await tx.wait({ timeoutMs: 60_000 });
-    } finally {
-      unsubscribe();
-    }
-
-    if (receipt.ok === false && receipt.error) model.error = receipt.error;
+    const receipt = await tx.wait({ timeoutMs: 60_000 });
+    if (receipt.status === "failed" && receipt.error) model.error = receipt.error;
 
     // One final sync to refresh state/revive_count from chain.
     await sync();
@@ -362,11 +341,9 @@ wallet.subscribe(() => render());
 async function init() {
   render();
 
-  await wallet.ready();
-
   // Warm the data-driver (ensures the first click is snappy).
   try {
-    await dusk.driver(DRIVER_URL);
+    await dusk.drivers.get(DRIVER_URL);
   } catch {
     model.error = "Missing or incompatible data_driver.wasm.";
     render();

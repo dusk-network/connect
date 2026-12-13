@@ -1,5 +1,5 @@
 import { defineDuskConnectButton } from "../../dist/ui.js";
-import { asDrc721, createDuskApp, DRC721_METHOD_SIGS, DUSK_CHAIN_PRESETS } from "../../dist/index.js";
+import { createDuskApp } from "../../dist/index.js";
 
 defineDuskConnectButton();
 
@@ -66,18 +66,14 @@ function accountEnumToString(a) {
 
 const qs = new URLSearchParams(window.location.search);
 const DEFAULT_NODE_URL = String(qs.get("nodeUrl") || "https://testnet.nodes.dusk.network");
-const DEFAULT_CHAIN_ID = DUSK_CHAIN_PRESETS.testnet;
+const DEFAULT_CHAIN_ID = "dusk:2";
 
 // Cache-busting helps during local dev when browsers cache WASM aggressively.
 const DRIVER_URL = "./data_driver.wasm?v=" + Date.now();
 
 const dusk = createDuskApp({
   nodeUrl: DEFAULT_NODE_URL,
-  chain: { chainId: DEFAULT_CHAIN_ID },
-  autoConnect: true,
 });
-
-await dusk.ready();
 
 const wallet = dusk.wallet;
 
@@ -90,10 +86,13 @@ if (connectBtn) connectBtn.wallet = wallet;
 
 function renderStatus() {
   const st = wallet.state;
-  setText("status", st.installed ? (st.authorized ? "Connected" : "Installed") : "Not installed");
-  setText("account", st.selectedProfile?.account || "—");
-  setText("chainId", st.chainId || "—");
-  setText("nodeUrl", st.node?.nodeUrl || DEFAULT_NODE_URL);
+  const installed = st.providers.length > 0;
+  const connected = st.session.status === "connected";
+  const net = st.session.status !== "disconnected" ? st.session.network : null;
+  setText("status", installed ? (connected ? "Connected" : "Installed") : "Not installed");
+  setText("account", connected ? st.session.profile.account : "—");
+  setText("chainId", net?.chainId || "—");
+  setText("nodeUrl", net?.nodeUrl || DEFAULT_NODE_URL);
 }
 
 wallet.subscribe(() => renderStatus());
@@ -115,14 +114,13 @@ async function loadNft() {
   const cid = normalizeContractIdInput($("contractId")?.value);
   nftContractId = cid;
 
-  const base = dusk.contract({
+  nft = dusk.contract({
     contractId: cid,
     driverUrl: DRIVER_URL,
-    name: "DRC721",
-    methodSigs: DRC721_METHOD_SIGS,
+    chain: { chainId: DEFAULT_CHAIN_ID },
+    defaultWrite: { autoConnect: true },
   });
 
-  nft = asDrc721(base);
   log(`Loaded contract: ${cid}`);
 }
 
@@ -147,9 +145,9 @@ $("btnMeta")?.addEventListener("click", async () => {
     await loadNft();
     const n = requireNft();
     const [name, symbol, baseUri] = await Promise.all([
-      n.read.name(),
-      n.read.symbol(),
-      n.read.baseUri(),
+      n.read("name"),
+      n.read("symbol"),
+      n.read("base_uri"),
     ]);
     log(`metadata: name=${name} symbol=${symbol} base_uri=${baseUri}`);
   } catch (e) {
@@ -162,7 +160,7 @@ $("btnOwner")?.addEventListener("click", async () => {
     await loadNft();
     const n = requireNft();
     const token_id = getTokenId();
-    const owner = await n.read.ownerOf({ token_id });
+    const owner = await n.read("owner_of", { token_id });
     log(`owner_of(${token_id}) = ${accountEnumToString(owner)}`);
   } catch (e) {
     log(`Error: ${e?.message ?? String(e)}`);
@@ -174,7 +172,7 @@ $("btnTokenUri")?.addEventListener("click", async () => {
     await loadNft();
     const n = requireNft();
     const token_id = getTokenId();
-    const uri = await n.read.tokenUri({ token_id });
+    const uri = await n.read("token_uri", { token_id });
     log(`token_uri(${token_id}) = ${uri}`);
   } catch (e) {
     log(`Error: ${e?.message ?? String(e)}`);
@@ -201,7 +199,7 @@ $("btnApprove")?.addEventListener("click", async () => {
     const n = requireNft();
     const token_id = getTokenId();
     const approved = parseDrcAccount($("approved")?.value);
-    const tx = await n.write.approve({ approved, token_id });
+    const tx = await n.write("approve", { approved, token_id });
     log(`approve submitted: ${tx.hash}`);
   } catch (e) {
     log(`Error: ${e?.message ?? String(e)}`);
@@ -214,7 +212,7 @@ $("btnSetApprovalForAll")?.addEventListener("click", async () => {
     const n = requireNft();
     const operator = parseDrcAccount($("operator")?.value);
     const approved = String($("operatorApproved")?.value ?? "true") === "true";
-    const tx = await n.write.setApprovalForAll({ operator, approved });
+    const tx = await n.write("set_approval_for_all", { operator, approved });
     log(`set_approval_for_all submitted: ${tx.hash}`);
   } catch (e) {
     log(`Error: ${e?.message ?? String(e)}`);
@@ -228,7 +226,7 @@ $("btnTransferFrom")?.addEventListener("click", async () => {
     const token_id = getTokenId();
     const from = parseDrcAccount($("from")?.value);
     const to = parseDrcAccount($("to")?.value);
-    const tx = await n.write.transferFrom({ from, to, token_id });
+    const tx = await n.write("transfer_from", { from, to, token_id });
     log(`transfer_from submitted: ${tx.hash}`);
   } catch (e) {
     log(`Error: ${e?.message ?? String(e)}`);

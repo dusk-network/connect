@@ -1,5 +1,5 @@
 import { defineDuskConnectButton } from "../../dist/ui.js";
-import { createDuskApp, DUSK_CHAIN_PRESETS } from "../../dist/index.js";
+import { createDuskApp } from "../../dist/index.js";
 
 defineDuskConnectButton();
 
@@ -39,12 +39,12 @@ function normalizeNetwork(net) {
 function chainIdForNetwork(net) {
   switch (net) {
     case "mainnet":
-      return DUSK_CHAIN_PRESETS.mainnet;
+      return "dusk:1";
     case "devnet":
-      return DUSK_CHAIN_PRESETS.devnet;
+      return "dusk:3";
     case "testnet":
     default:
-      return DUSK_CHAIN_PRESETS.testnet;
+      return "dusk:2";
   }
 }
 
@@ -252,21 +252,21 @@ function createMethodCard(methodName, methodInfo, contract, wallet) {
       schemaLog(`Calling ${methodName}(${args !== null ? JSON.stringify(args) : ""})`);
 
       if (isRead) {
-        const result = await contract.call[methodName](args);
+        const result = await contract.read(methodName, args);
         schemaLog(`✓ ${methodName} => ${JSON.stringify(result)}`);
       } else {
-        if (!wallet.state.authorized) {
+        if (wallet.state.session.status !== "connected") {
           await wallet.connect();
         }
-        const tx = await contract.write[methodName](args, { amount: "0", deposit: "0" });
+        const tx = await contract.write(methodName, args, { amount: "0", deposit: "0" });
         schemaLog(`✓ ${methodName} tx submitted: ${tx.hash}`);
         const receipt = await tx.wait({ timeoutMs: 60_000 });
-        if (receipt.ok === true) {
+        if (receipt.status === "executed") {
           schemaLog(`✓ ${methodName} confirmed!`);
-        } else if (receipt.ok === null) {
-          schemaLog(`? ${methodName} execution outcome is unknown`);
-        } else {
+        } else if (receipt.status === "failed") {
           schemaLog(`✗ ${methodName} failed: ${receipt.error || "unknown"}`);
+        } else {
+          schemaLog(`? ${methodName} execution outcome is ${receipt.status}`);
         }
       }
     } catch (err) {
@@ -353,8 +353,6 @@ if (inputContract) inputContract.value = cfg.contractId;
 
 let dusk = createDuskApp({
   nodeUrl: cfg.nodeUrl,
-  chain: { chainId: chainIdForNetwork(cfg.network) },
-  autoConnect: false,
 });
 
 if (connectBtn) connectBtn.wallet = dusk.wallet;
@@ -363,21 +361,20 @@ async function loadSchema() {
   const next = readConfig();
   setStatus("Loading schema...", "muted");
 
+  dusk.destroy();
   dusk = createDuskApp({
     nodeUrl: next.nodeUrl,
-    chain: { chainId: chainIdForNetwork(next.network) },
-    autoConnect: false,
   });
   if (connectBtn) connectBtn.wallet = dusk.wallet;
 
   try {
-    const driver = await dusk.driver(next.driverUrl);
+    const driver = await dusk.drivers.get(next.driverUrl);
     const schema = driver.getSchema();
     const version = driver.getVersion();
     const contract = dusk.contract({
-      name: "Schema Target",
       contractId: next.contractId,
       driverUrl: next.driverUrl,
+      chain: { chainId: chainIdForNetwork(next.network) },
     });
 
     initSchemaExplorer({

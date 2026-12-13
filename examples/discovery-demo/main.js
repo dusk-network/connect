@@ -259,7 +259,8 @@ function log(line) {
 }
 
 function renderProviders(state) {
-  const providers = state.availableProviders ?? [];
+  const providers = state.providers ?? [];
+  const selectedId = state.selectedProvider?.uuid ?? null;
   elProviderList.replaceChildren();
 
   if (!providers.length) {
@@ -286,7 +287,7 @@ function renderProviders(state) {
   for (const provider of providers) {
     const card = document.createElement("article");
     card.className = "providerCard";
-    card.dataset.selected = provider.uuid === state.providerId ? "true" : "false";
+    card.dataset.selected = provider.uuid === selectedId ? "true" : "false";
 
     const main = document.createElement("div");
     main.className = "providerMain";
@@ -310,7 +311,7 @@ function renderProviders(state) {
     button.className = "providerUse";
     button.type = "button";
     button.dataset.providerId = provider.uuid;
-    button.textContent = provider.uuid === state.providerId ? "Selected" : "Use Wallet";
+    button.textContent = provider.uuid === selectedId ? "Selected" : "Use Wallet";
 
     copy.append(name, uuid, rdns);
     main.append(providerIcon(provider), copy);
@@ -320,9 +321,10 @@ function renderProviders(state) {
 }
 
 function render(state) {
-  const installed = !!state.installed;
-  const needsSelection = installed && !state.providerId;
-  const connected = !!state.authorized && (state.profiles?.length ?? 0) > 0;
+  const installed = state.providers.length > 0;
+  const selectedId = state.selectedProvider?.uuid ?? null;
+  const needsSelection = installed && !selectedId;
+  const connected = state.session.status === "connected";
 
   elStatus.textContent = !installed
     ? "No wallets discovered"
@@ -330,32 +332,34 @@ function render(state) {
       ? "Choose wallet"
       : connected
         ? "Connected"
-        : "Wallet selected";
-  elSelectedWallet.textContent = state.providerInfo?.name ?? "—";
-  elProviderId.textContent = state.providerId ?? "—";
-  elAccount.textContent = connected ? shorten(state.selectedProfile?.account || state.profiles[0]?.account) : "—";
-  elChainId.textContent = state.chainId ?? "—";
+        : state.session.status === "locked"
+          ? "Locked"
+          : "Wallet selected";
+  elSelectedWallet.textContent = state.selectedProvider?.name ?? "—";
+  elProviderId.textContent = selectedId ?? "—";
+  elAccount.textContent = connected ? shorten(state.session.profile.account) : "—";
+  elChainId.textContent = state.session.status !== "disconnected" ? (state.session.network?.chainId ?? "—") : "—";
   renderProviders(state);
 }
 
 wallet.subscribe((state) => {
   render(state);
   log(
-    `state -> installed=${state.installed} providers=${state.availableProviders.length} selected=${state.providerId ?? "none"} authorized=${state.authorized}`
+    `state -> providers=${state.providers.length} selected=${state.selectedProvider?.uuid ?? "none"} session=${state.session.status}`
   );
 });
 
-elProviderList.addEventListener("click", async (event) => {
+elProviderList.addEventListener("click", (event) => {
   const target = event.target.closest("[data-provider-id]");
   if (!target || target.disabled) return;
   const providerId = target.getAttribute("data-provider-id");
   if (!providerId) return;
-  await wallet.selectProvider(providerId);
+  wallet.selectProvider(providerId);
   log(`selected provider ${providerId}`);
 });
 
-btnDiscover.addEventListener("click", async () => {
-  await wallet.discoverProviders();
+btnDiscover.addEventListener("click", () => {
+  wallet.discoverProviders();
   log("rediscovery requested");
 });
 
@@ -388,6 +392,5 @@ btnBalance.addEventListener("click", async () => {
   }
 });
 
-await wallet.ready();
 render(wallet.state);
 log("demo initialized");

@@ -1,32 +1,23 @@
 /**
- * Data-driver WASM loader (JS runtime bindings).
- *
- * A “data-driver” is a WASM module that knows how to:
- *  - encode JSON inputs for a contract function -> RKYV bytes
- *  - decode RKYV bytes from inputs/outputs/events -> JSON
- *
- * It does not perform on-chain calls; it only (de)serializes according to the
- * contract's ABI exposed via the Rust `ConvertibleContract` trait.
+ * Rust `ConvertibleContract` WASM data-driver bindings and self-evicting cache.
  */
 
-/** Contract data-driver interface used to encode and decode contract calls. */
+/** Contract data-driver interface used to encode and decode RKYV contract calls. */
 export type DuskDataDriver = {
   init?: () => number | void;
-
-  /** Encodes JSON input into RKYV bytes */
   encodeInputFn: (fnName: string, json: string) => Uint8Array;
-  /** Decodes RKYV input bytes into JSON */
-  decodeInputFn: (fnName: string, rkyvBytes: Uint8Array) => any;
-  /** Decodes RKYV output bytes into JSON */
-  decodeOutputFn: (fnName: string, rkyvBytes: Uint8Array) => any;
-  /** Decodes RKYV event bytes into JSON */
-  decodeEvent: (eventName: string, rkyvBytes: Uint8Array) => any;
-
-  /** Returns the contract's JSON schema */
-  getSchema: () => any;
-  /** Returns the contract's semantic version string */
+  decodeInputFn: (fnName: string, rkyvBytes: Uint8Array) => unknown;
+  decodeOutputFn: (fnName: string, rkyvBytes: Uint8Array) => unknown;
+  decodeEvent: (eventName: string, rkyvBytes: Uint8Array) => unknown;
+  getSchema: () => unknown;
   getVersion: () => string;
 };
+
+/** Self-evicting cache for fetched WASM data-drivers (failed fetches are never pinned). */
+export type DuskDriverCache = Readonly<{
+  get(url: string, opts?: { fetch?: typeof fetch; init?: RequestInit }): Promise<DuskDataDriver>;
+  clear(): void;
+}>;
 
 type WasmExports = WebAssembly.Exports & {
   memory: WebAssembly.Memory;
@@ -74,25 +65,61 @@ const OUT_START = 64 * 1024;
 const OUT_MAX = 2 * 1024 * 1024;
 const OUT_TRIES = 6;
 
-function u8(bytes: Uint8Array | ArrayBuffer): Uint8Array {
-  return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-}
-
 function looksLikeBufferTooSmall(err: string): boolean {
   const s = err.toLowerCase();
-  return (s.includes("buffer") && s.includes("small")) || s.includes("insufficient") || s.includes("out_size");
+  return (
+    (s.includes("buffer") && s.includes("small")) ||
+    s.includes("insufficient") ||
+    s.includes("out_size")
+  );
 }
 
 /**
- * Create a JS driver from a compiled WASM binary.
+ * Serialize JS input values to JSON for Rust `ConvertibleContract` drivers.
+ * `bigint` values serialize as exact bare JSON integers (no `JsonText` workaround needed).
  */
-export async function loadWasmDataDriver(bytes: Uint8Array | ArrayBuffer): Promise<DuskDataDriver> {
-  const wasmBytes = u8(bytes);
+export function encodeDriverJson(value: unknown): string {
+  const seen = new Set<object>();
+  const serialize = (v: unknown): string => {
+    if (v === undefined || v === null) return "null";
+    if (typeof v === "bigint") return v.toString();
+    if (typeof v === "boolean" || typeof v === "string") return JSON.stringify(v);
+    if (typeof v === "number") {
+      if (!Number.isFinite(v)) throw new TypeError("Non-finite number in contract input");
+      return String(v);
+    }
+    if (typeof v === "object") {
+      const obj = v as object;
+      if (seen.has(obj)) throw new TypeError("Circular reference in contract input");
+      seen.add(obj);
+      try {
+        if (Array.isArray(v)) {
+          return `[${v.map((item) => serialize(item)).join(",")}]`;
+        }
+        const entries: string[] = [];
+        for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+          if (val === undefined) continue;
+          entries.push(`${JSON.stringify(k)}:${serialize(val)}`);
+        }
+        return `{${entries.join(",")}}`;
+      } finally {
+        seen.delete(obj);
+      }
+    }
+    throw new TypeError(`Unsupported contract argument type: ${typeof v}`);
+  };
+  return serialize(value);
+}
 
-  // `WebAssembly.instantiate` has slightly different typings across runtimes.
-  // Runtime-wise, we can always grab `.instance` if present, else treat result as instance.
-  const instantiated = await WebAssembly.instantiate(wasmBytes, { env: {} } as any);
-  const instance: WebAssembly.Instance = (instantiated as any).instance ?? (instantiated as any);
+/** Instantiate a {@link DuskDataDriver} from compiled WASM bytes. */
+export async function loadWasmDataDriver(bytes: Uint8Array | ArrayBuffer): Promise<DuskDataDriver> {
+  const wasmBytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const instantiated = (await WebAssembly.instantiate(
+    wasmBytes,
+    { env: {} } as WebAssembly.Imports
+  )) as unknown as WebAssembly.WebAssemblyInstantiatedSource | WebAssembly.Instance;
+  const instance: WebAssembly.Instance =
+    "instance" in instantiated ? instantiated.instance : instantiated;
   const exports = instance.exports as unknown as WasmExports;
 
   if (!exports?.memory || typeof exports.alloc !== "function" || typeof exports.dealloc !== "function") {
@@ -111,26 +138,21 @@ export async function loadWasmDataDriver(bytes: Uint8Array | ArrayBuffer): Promi
     }
   };
 
-  const allocBytes = (bytes: Uint8Array): [ptr: number, len: number] => {
-    const ptr = exports.alloc(bytes.length);
-    new Uint8Array(memory.buffer, ptr, bytes.length).set(bytes);
-    return [ptr, bytes.length];
-  };
-
-  const withAllocBytes = <T>(bytes: Uint8Array, fn: (ptr: number, len: number) => T): T => {
-    const [ptr, len] = allocBytes(bytes);
+  const withAllocBytes = <T>(data: Uint8Array, fn: (ptr: number, len: number) => T): T => {
+    const ptr = exports.alloc(data.length);
+    new Uint8Array(memory.buffer, ptr, data.length).set(data);
     try {
-      return fn(ptr, len);
+      return fn(ptr, data.length);
     } finally {
-      safeDealloc(ptr, len);
+      safeDealloc(ptr, data.length);
     }
   };
 
-  const withAllocStr = <T>(s: string, fn: (ptr: number, len: number) => T): T => withAllocBytes(enc.encode(s), fn);
+  const withAllocStr = <T>(s: string, fn: (ptr: number, len: number) => T): T =>
+    withAllocBytes(enc.encode(s), fn);
 
   const readOut = (ptr: number, outSize: number): Uint8Array => {
-    const dv = new DataView(memory.buffer, ptr, 4);
-    const n = dv.getUint32(0, true);
+    const n = new DataView(memory.buffer, ptr, 4).getUint32(0, true);
     if (n > outSize - 4) throw new Error(`Invalid output size: ${n}`);
     return new Uint8Array(memory.buffer, ptr + 4, n).slice();
   };
@@ -143,9 +165,8 @@ export async function loadWasmDataDriver(bytes: Uint8Array | ArrayBuffer): Promi
       try {
         exports.get_last_error(outPtr, bufSize);
         return dec.decode(readOut(outPtr, bufSize));
-      } catch (e: any) {
-        // If the message didn't fit, retry a bit bigger.
-        if (String(e?.message || "").includes("Invalid output size") && bufSize < 64 * 1024) {
+      } catch (e: unknown) {
+        if (String((e as Error)?.message ?? "").includes("Invalid output size") && bufSize < 64 * 1024) {
           outSize = bufSize * 2;
           continue;
         }
@@ -165,7 +186,6 @@ export async function loadWasmDataDriver(bytes: Uint8Array | ArrayBuffer): Promi
       try {
         const code = ffi(outPtr, bufSize);
         if (code === 0) return readOut(outPtr, bufSize);
-
         const err = getLastError();
         if (err && looksLikeBufferTooSmall(err) && bufSize < OUT_MAX) {
           outSize = Math.min(bufSize * 2, OUT_MAX);
@@ -176,43 +196,37 @@ export async function loadWasmDataDriver(bytes: Uint8Array | ArrayBuffer): Promi
         safeDealloc(outPtr, bufSize);
       }
     }
-
     throw new Error("FFI call failed: output buffer too small (max retries reached)");
   };
 
-  const parseJson = (bytes: Uint8Array) => JSON.parse(dec.decode(bytes));
-
-  const callStrBytes = (ffi: WasmExports["decode_input_fn"], name: string, rkyvBytes: Uint8Array) =>
-    withAllocStr(name, (namePtr, nameLen) =>
-      withAllocBytes(rkyvBytes, (bPtr, bLen) =>
-        callOut((outPtr, outSize) => ffi(namePtr, nameLen, bPtr, bLen, outPtr, outSize))
-      )
-    );
-
-  const callStrStr = (ffi: WasmExports["encode_input_fn"], name: string, json: string) =>
-    withAllocStr(name, (namePtr, nameLen) =>
-      withAllocStr(json, (jsonPtr, jsonLen) =>
-        callOut((outPtr, outSize) => ffi(namePtr, nameLen, jsonPtr, jsonLen, outPtr, outSize))
+  const callStrBytes = (
+    ffi: (a: number, b: number, c: number, d: number, e: number, f: number) => number,
+    name: string,
+    rkyvBytes: Uint8Array
+  ): unknown =>
+    JSON.parse(
+      dec.decode(
+        withAllocStr(name, (namePtr, nameLen) =>
+          withAllocBytes(rkyvBytes, (bPtr, bLen) =>
+            callOut((outPtr, outSize) => ffi(namePtr, nameLen, bPtr, bLen, outPtr, outSize))
+          )
+        )
       )
     );
 
   return {
-    encodeInputFn: (fnName, json) => callStrStr(exports.encode_input_fn, String(fnName), String(json)),
-
-    decodeInputFn: (fnName, rkyvBytes) => parseJson(callStrBytes(exports.decode_input_fn, String(fnName), rkyvBytes)),
-
-    decodeOutputFn: (fnName, rkyvBytes) => parseJson(callStrBytes(exports.decode_output_fn, String(fnName), rkyvBytes)),
-
-    decodeEvent: (eventName, rkyvBytes) =>
-      parseJson(
-        withAllocStr(String(eventName), (evPtr, evLen) =>
-          withAllocBytes(rkyvBytes, (bPtr, bLen) =>
-            callOut((outPtr, outSize) => exports.decode_event(evPtr, evLen, bPtr, bLen, outPtr, outSize))
+    encodeInputFn: (fnName, json) =>
+      withAllocStr(String(fnName), (fnPtr, fnLen) =>
+        withAllocStr(String(json), (jsonPtr, jsonLen) =>
+          callOut((outPtr, outSize) =>
+            exports.encode_input_fn(fnPtr, fnLen, jsonPtr, jsonLen, outPtr, outSize)
           )
         )
       ),
-
-    getSchema: () => parseJson(callOut((outPtr, outSize) => exports.get_schema(outPtr, outSize))),
+    decodeInputFn: (fnName, rkyvBytes) => callStrBytes(exports.decode_input_fn, String(fnName), rkyvBytes),
+    decodeOutputFn: (fnName, rkyvBytes) => callStrBytes(exports.decode_output_fn, String(fnName), rkyvBytes),
+    decodeEvent: (eventName, rkyvBytes) => callStrBytes(exports.decode_event, String(eventName), rkyvBytes),
+    getSchema: () => JSON.parse(dec.decode(callOut((outPtr, outSize) => exports.get_schema(outPtr, outSize)))),
     getVersion: () => dec.decode(callOut((outPtr, outSize) => exports.get_version(outPtr, outSize))),
     init: () => exports.init?.(),
   };
@@ -226,12 +240,32 @@ export async function fetchWasmDataDriver(
   const f = opts.fetch ?? fetch;
   const res = await f(url, opts.init);
   if (!res.ok) throw new Error(`Failed to fetch data-driver wasm (${res.status} ${res.statusText})`);
-  const buf = await res.arrayBuffer();
-  const driver = await loadWasmDataDriver(new Uint8Array(buf));
+  const driver = await loadWasmDataDriver(new Uint8Array(await res.arrayBuffer()));
   try {
     driver.init?.();
   } catch {
-    // ignore
+    // ignore optional init errors
   }
   return driver;
+}
+
+/** Create a URL-keyed WASM data-driver cache that evicts rejected loads so retries succeed cleanly. */
+export function createDriverCache(): DuskDriverCache {
+  const cache = new Map<string, Promise<DuskDataDriver>>();
+  return Object.freeze({
+    get(url, opts) {
+      const key = String(url);
+      const existing = cache.get(key);
+      if (existing) return existing;
+      const pending = fetchWasmDataDriver(key, opts).catch((err) => {
+        if (cache.get(key) === pending) cache.delete(key);
+        throw err;
+      });
+      cache.set(key, pending);
+      return pending;
+    },
+    clear() {
+      cache.clear();
+    },
+  });
 }

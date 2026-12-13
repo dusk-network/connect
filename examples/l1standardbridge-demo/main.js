@@ -3,14 +3,14 @@
  * ------------------------------------------------------------
  * - Uses Dusk wallet discovery + explicit provider selection
  * - Uses createDuskApp() + a local WASM data-driver for encode/decode
- * - Reads via contract.call.*
- * - Writes via contract.write.* with tx.onStatus + tx.wait
+ * - Reads via contract.read(...)
+ * - Writes via contract.write(...) with tx.wait(...)
  *
  * IMPORTANT: reads are NOT polled. Click Refresh to query the node.
  */
 
 import { defineDuskConnectButton } from "../../dist/ui.js";
-import { createDuskApp, DUSK_CHAIN_PRESETS } from "../../dist/index.js";
+import { createDuskApp } from "../../dist/index.js";
 
 defineDuskConnectButton();
 
@@ -39,12 +39,12 @@ function normalizeNetwork(net) {
 function chainIdForNetwork(net) {
   switch (net) {
     case "mainnet":
-      return DUSK_CHAIN_PRESETS.mainnet;
+      return "dusk:1";
     case "devnet":
-      return DUSK_CHAIN_PRESETS.devnet;
+      return "dusk:3";
     case "testnet":
     default:
-      return DUSK_CHAIN_PRESETS.testnet;
+      return "dusk:2";
   }
 }
 
@@ -108,24 +108,12 @@ const cfg = {
 
 const dusk = createDuskApp({
   nodeUrl: cfg.nodeUrl,
-  chain: { chainId: chainIdForNetwork(cfg.network) },
-  autoConnect: true,
   contracts: {
     bridge: {
-      name: "L1StandardBridge",
       contractId: cfg.contractId,
       driverUrl: cfg.driverUrl,
-      methodSigs: {
-        is_paused: "is_paused()",
-        pause: "pause()",
-        unpause: "unpause()",
-        owner: "owner()",
-        version: "version()",
-        deposit_fee: "deposit_fee()",
-        deposit_gas_limit: "deposit_gas_limit()",
-        set_u64: "set_u64(SetU64)",
-        set_evm_address_or_offset: "set_evm_address_or_offset(SetEVMAddressOrOffset)",
-      },
+      chain: { chainId: chainIdForNetwork(cfg.network) },
+      defaultWrite: { autoConnect: true },
     },
   },
 });
@@ -247,17 +235,17 @@ async function syncLight() {
   setBadge(ui.syncBadge, "info", "loading");
 
   // NOTE: keep this list small to avoid triggering nodes with many queries.
-  const paused = await readOne("is_paused", () => c.call.is_paused(undefined, { signal }));
+  const paused = await readOne("is_paused", () => c.read("is_paused", undefined, { signal }));
   await sleep(60);
-  const depositFee = await readOne("deposit_fee", () => c.call.deposit_fee(undefined, { signal }));
+  const depositFee = await readOne("deposit_fee", () => c.read("deposit_fee", undefined, { signal }));
   await sleep(60);
   const depositGas = await readOne("deposit_gas_limit", () =>
-    c.call.deposit_gas_limit(undefined, { signal })
+    c.read("deposit_gas_limit", undefined, { signal })
   );
   await sleep(60);
-  const owner = await readOne("owner", () => c.call.owner(undefined, { signal }));
+  const owner = await readOne("owner", () => c.read("owner", undefined, { signal }));
   await sleep(60);
-  const version = await readOne("version", () => c.call.version(undefined, { signal }));
+  const version = await readOne("version", () => c.read("version", undefined, { signal }));
 
   ui.vPaused.textContent = paused.ok ? String(paused.value) : "—";
   ui.vDepositFee.textContent = depositFee.ok ? fmtU64(depositFee.value) : "—";
@@ -289,38 +277,42 @@ async function syncFull() {
   setBadge(ui.syncBadge, "info", "loading (full)");
 
   // Full sync: still sequential, but does more calls. Use sparingly.
-  const paused = await readOne("is_paused", () => c.call.is_paused(undefined, { signal }));
+  const paused = await readOne("is_paused", () => c.read("is_paused", undefined, { signal }));
   await sleep(60);
-  const depositFee = await readOne("deposit_fee", () => c.call.deposit_fee(undefined, { signal }));
+  const depositFee = await readOne("deposit_fee", () => c.read("deposit_fee", undefined, { signal }));
   await sleep(60);
   const depositGas = await readOne("deposit_gas_limit", () =>
-    c.call.deposit_gas_limit(undefined, { signal })
+    c.read("deposit_gas_limit", undefined, { signal })
   );
   await sleep(60);
-  const owner = await readOne("owner", () => c.call.owner(undefined, { signal }));
+  const owner = await readOne("owner", () => c.read("owner", undefined, { signal }));
   await sleep(60);
-  const version = await readOne("version", () => c.call.version(undefined, { signal }));
+  const version = await readOne("version", () => c.read("version", undefined, { signal }));
   await sleep(60);
 
   const finalization = await readOne("finalization_period", () =>
-    c.call.finalization_period(undefined, { signal })
+    c.read("finalization_period", undefined, { signal })
   );
   await sleep(60);
-  const minGas = await readOne("min_gas_limit", () => c.call.min_gas_limit(undefined, { signal }));
+  const minGas = await readOne("min_gas_limit", () => c.read("min_gas_limit", undefined, { signal }));
   await sleep(60);
-  const maxData = await readOne("max_data_length", () => c.call.max_data_length(undefined, { signal }));
+  const maxData = await readOne("max_data_length", () => c.read("max_data_length", undefined, { signal }));
   await sleep(60);
   const collected = await readOne("collected_deposit_fees", () =>
-    c.call.collected_deposit_fees(undefined, { signal })
+    c.read("collected_deposit_fees", undefined, { signal })
   );
   await sleep(60);
-  const nonce = await readOne("nonce", () => c.call.nonce(undefined, { signal }));
+  const nonce = await readOne("nonce", () => c.read("nonce", undefined, { signal }));
   await sleep(60);
-  const nextBridge = await readOne("next_bridge", () => c.call.next_bridge(undefined, { signal }));
+  const nextBridge = await readOne("next_bridge", () => c.read("next_bridge", undefined, { signal }));
   await sleep(60);
-  const thisBridgeMapped = await readOne("this_bridge_mapped", () => c.call.this_bridge_mapped(undefined, { signal }));
+  const thisBridgeMapped = await readOne("this_bridge_mapped", () =>
+    c.read("this_bridge_mapped", undefined, { signal })
+  );
   await sleep(60);
-  const thisMessengerMapped = await readOne("this_messenger_mapped", () => c.call.this_messenger_mapped(undefined, { signal }));
+  const thisMessengerMapped = await readOne("this_messenger_mapped", () =>
+    c.read("this_messenger_mapped", undefined, { signal })
+  );
 
   // Top panel
   ui.vPaused.textContent = paused.ok ? String(paused.value) : "—";
@@ -366,37 +358,22 @@ async function sendTx(fnName, args) {
 
   try {
     /** @type {import("@dusk/connect").TxHandle} */
-    const tx =
-      args === undefined
-        ? await c.write[fnName](undefined, { amount: "0", deposit: "0" })
-        : await c.write[fnName](args, { amount: "0", deposit: "0" });
-
-    const unsub = tx.onStatus((u) => {
-      if (u.status === "submitted") {
-        setBadge(ui.txBadge, "info", "submitted");
-        log(`submitted: ${u.hash}`);
-      } else if (u.status === "executing") {
-        setBadge(ui.txBadge, "warn", "executing");
-        log(`executing: ${u.hash}`);
-      } else {
-        const ok = u.receipt?.ok;
-        setBadge(ui.txBadge, ok === null ? "warn" : ok ? "ok" : "err", ok === null ? "unknown" : u.status);
-        log(`${ok === null ? "unknown" : u.status}: ${u.hash}`);
-        if (ok !== true && u.receipt?.error) log(`error: ${u.receipt.error}`);
-      }
-    });
+    const tx = await c.write(fnName, args, { amount: "0", deposit: "0" });
+    setBadge(ui.txBadge, "info", "submitted");
+    log(`submitted: ${tx.hash}`);
 
     const receipt = await tx.wait({ timeoutMs: 90_000 });
-    unsub?.();
-
-    if (receipt.ok === true) {
+    if (receipt.status === "executed") {
+      setBadge(ui.txBadge, "ok", "executed");
       log("executed ✅");
-    } else if (receipt.ok === null) {
-      log("execution outcome is unknown");
+    } else if (receipt.status === "failed") {
+      setBadge(ui.txBadge, "err", "failed");
+      log(`tx failed ❌${receipt.error ? `: ${receipt.error}` : ""}`);
     } else {
-      log("tx failed ❌");
+      setBadge(ui.txBadge, "warn", receipt.status);
+      log(`execution outcome is ${receipt.status}`);
     }
-    if (receipt.ok !== false) await syncLight();
+    if (receipt.status !== "failed") await syncLight();
   } catch (e) {
     setBadge(ui.txBadge, "err", "error");
     log(`tx error: ${fmtError(e)}`);
@@ -480,7 +457,7 @@ ui.btnSetEvm.addEventListener("click", async () => {
 
   try {
     // Loads the driver WASM (no node calls)
-    await dusk.ready();
+    await dusk.preloadDrivers();
   } catch (e) {
     log("driver load error: " + fmtError(e));
     setBadge(ui.txBadge, "err", "driver error");
