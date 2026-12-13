@@ -687,8 +687,15 @@ describe("popup protocol security & lifecycle", () => {
       expect(retryPopup.raw.close).toHaveBeenCalled();
     }
 
-    // 6. onPopupBlocked throwing a null-prototype object normalizes cleanly and does not wedge inFlight
-    {
+    // 6. onPopupBlocked throwing null-prototype or hostile-getter objects normalizes cleanly and does not wedge inFlight
+    for (const hostile of [
+      Object.create(null),
+      {
+        get data() {
+          throw new TypeError("data unavailable");
+        },
+      },
+    ]) {
       const popup = makeFakePopupWindow();
       let blockedOnce = true;
       const { host, deliver } = makeFakeHostWindow(() => (blockedOnce ? ((blockedOnce = false), null) : popup.win));
@@ -696,12 +703,13 @@ describe("popup protocol security & lifecycle", () => {
         connectUrl: CONNECT_URL,
         windowRef: host,
         onPopupBlocked: () => {
-          throw Object.create(null);
+          throw hostile;
         },
       });
       await expect(prov.request({ method: "dusk_sendTransaction", params: validTransfer })).rejects.toSatisfy(
         (e: unknown) => isDuskError(e, "internal") && e.submission === "not_sent"
       );
+      expect(prov.isBusy).toBe(false);
       // Provider is not stuck busy: a subsequent request opens and succeeds normally.
       const nextP = prov.request({ method: "dusk_requestProfiles" });
       deliver(WALLET_ORIGIN, popup.win, READY);

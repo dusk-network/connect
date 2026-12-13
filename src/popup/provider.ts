@@ -851,15 +851,29 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
       active.popup.postMessage(encoded, walletOrigin);
       return (await reqDeferred.promise) as T;
     } catch (err) {
-      let error: Error = err instanceof Error ? err : toDuskError(err);
-      if (!pending.dispatched && !inspectOutcomeUncertainty(error).uncertain) {
-        const dErr = toDuskError(error);
-        const existingData = isPlainObject(dErr.data) ? dErr.data : undefined;
-        error = new DuskError(dErr.reason, dErr.message, {
-          ...(dErr.code !== undefined ? { code: dErr.code } : {}),
-          data: { ...(existingData ?? {}), sent: false },
-          ...(method === "dusk_sendTransaction" ? { submission: "not_sent" } : {}),
-          cause: dErr,
+      let error: Error;
+      try {
+        error = err instanceof Error ? err : toDuskError(err);
+        if (!pending.dispatched && !inspectOutcomeUncertainty(error).uncertain) {
+          const dErr = toDuskError(error);
+          const existingData = isPlainObject(dErr.data) ? dErr.data : undefined;
+          error = new DuskError(dErr.reason, dErr.message, {
+            ...(dErr.code !== undefined ? { code: dErr.code } : {}),
+            data: { ...(existingData ?? {}), sent: false },
+            ...(method === "dusk_sendTransaction" ? { submission: "not_sent" } : {}),
+            cause: dErr,
+          });
+        }
+      } catch (normErr) {
+        const msg = normErr instanceof Error && normErr.message ? normErr.message : "Unknown Dusk wallet error";
+        error = new DuskError("internal", msg, {
+          ...(!pending.dispatched
+            ? {
+                data: { sent: false },
+                ...(method === "dusk_sendTransaction" ? { submission: "not_sent" } : {}),
+              }
+            : {}),
+          cause: err,
         });
       }
       if (inFlight === pending) {

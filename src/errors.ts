@@ -247,6 +247,15 @@ export function inspectOutcomeUncertainty(err: unknown): {
   return found;
 }
 
+function safeErrorString(err: unknown): string {
+  if (err == null) return "Unknown Dusk wallet error";
+  try {
+    return String(err);
+  } catch {
+    return "Unknown Dusk wallet error";
+  }
+}
+
 /**
  * Normalize any unknown thrown value (unwrapping a nested {@link DuskError} or wire error
  * across up to 4 `.cause` hops) into a {@link DuskError}.
@@ -278,20 +287,12 @@ export function toDuskError(err: unknown, fallbackReason: DuskErrorReason = "int
     }
   }
 
-  let fallbackMessage = "Unknown Dusk wallet error";
-  if (err != null) {
-    try {
-      fallbackMessage = String(err);
-    } catch {
-      // Null-prototype objects have no toString/valueOf
-    }
-  }
   const message =
     err instanceof Error
       ? err.message
       : typeof record?.message === "string" && record.message.trim()
         ? record.message
-        : fallbackMessage;
+        : safeErrorString(err);
   return new DuskError(inferReason(code, data, fallbackReason), message, {
     ...(code !== undefined ? { code } : {}),
     data,

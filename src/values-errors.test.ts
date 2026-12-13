@@ -204,6 +204,19 @@ describe("errors", () => {
     const normProto = toDuskError(protoPoison);
     expect(normProto.reason).toBe("disconnected");
     expect(typeof normProto.reason).toBe("string");
+
+    // Lazy string coercion: custom toString() is NOT invoked when a valid message already exists.
+    let toStringCalls = 0;
+    const withMsg = {
+      message: "Keep this message",
+      toString() {
+        toStringCalls += 1;
+        return "mutated";
+      },
+    };
+    const normWithMsg = toDuskError(withMsg);
+    expect(normWithMsg.message).toBe("Keep this message");
+    expect(toStringCalls).toBe(0);
   });
 });
 
