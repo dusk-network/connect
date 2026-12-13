@@ -9,7 +9,7 @@ Canonical source ownership:
 - Provider API: [dusk-network/wallet docs/provider-api.md](https://github.com/dusk-network/wallet/blob/main/docs/provider-api.md)
 - Security/threat model: [dusk-network/wallet docs/SECURITY.md](https://github.com/dusk-network/wallet/blob/main/docs/SECURITY.md)
 - Runnable SDK fixture: `examples/reference-wallet/`
-- SDK conformance coverage: `src/wallet-implementer.integration.test.ts`
+- SDK conformance coverage: `src/wallet.test.ts` and `src/wallet-inpage.integration.test.ts`
 
 Discovery is event-based:
 
@@ -45,7 +45,7 @@ The snippets below use `crypto.randomUUID()` in a secure context or on localhost
 
 The announced provider should expose:
 
-- `request({ method, params })`
+- `request({ method, params, expected? })`
 - `on(eventName, handler)`
 - `once(eventName, handler)`
 - `off(eventName, handler)`
@@ -98,8 +98,17 @@ permissions, errors, and limits. Wallets should expose these v0.1 methods:
 - `dusk_sendTransaction`
 - `dusk_watchAsset`
 - `dusk_signMessage`
+- `dusk_signTypedData`
 - `dusk_signAuth`
 - `dusk_disconnect`
+
+### Context Pinning & Send Error Metadata
+
+For signing and transaction methods (`dusk_sendTransaction`, `dusk_signMessage`, `dusk_signTypedData`, `dusk_signAuth`), `@dusk/connect` passes an optional `expected?: { chainId?: string; account?: string }` envelope field on `request(...)`. Wallets should reject mismatches before signing with code `4900` and `data: { reason: "context_changed", sent: false }`.
+
+For `dusk_sendTransaction` failures, `@dusk/connect` fails closed to `outcome_unknown` unless the error proves nothing was broadcast:
+- Attach `data: { sent: false, ... }` when a failure is guaranteed pre-broadcast (e.g., validation, context mismatch, lock/disconnect before dispatch).
+- Attach `data: { reason: "outcome_unknown", sent: "unknown", hash? }` (code `4900`) whenever broadcast may have succeeded after signing.
 
 ## Event Semantics
 
@@ -203,7 +212,7 @@ const provider = {
     };
     events.on(eventName, wrapped);
   },
-  async request({ method, params }) {
+  async request({ method, params, expected }) {
     switch (method) {
       case "dusk_getCapabilities":
         return {
@@ -292,27 +301,8 @@ window.addEventListener(DUSK_REQUEST_PROVIDER_EVENT, announce);
 announce();
 ```
 
-## Conformance Helper
+## Integration Verification
 
-Wallet repositories can run the reusable Connect conformance helper in a
-browser-like test environment:
+Verify your provider directly against `createDuskWallet()` in a browser-like test environment (`jsdom` or `happy-dom`) by announcing via `dusk:announceProvider` and exercising discovery, `connect()`, `refresh()`, `getCapabilities()`, `ensureChain()`, `expected` context pinning, `disconnect()`, and provider events (`connect`, `disconnect`, `profilesChanged`, `chainChanged`, `duskNodeChanged`).
 
-```ts
-import { runWalletConformance } from "@dusk/connect/testing";
-
-await runWalletConformance({
-  installWallet(window) {
-    // install your provider into the supplied window
-  },
-  expectedProvider: {
-    rdns: "com.example.wallet",
-  },
-});
-```
-
-The helper checks discovery, profile connection, passive profile reads,
-capabilities, chain switching, and basic provider events. Pass `expectedName`
-to check that Connect keeps your first profile's `name`.
-
-The runnable browser example lives at `examples/reference-wallet/`. The matching
-repository integration test is `src/wallet-implementer.integration.test.ts`.
+See `src/wallet-inpage.integration.test.ts` and `examples/reference-wallet/` for reference harnesses.

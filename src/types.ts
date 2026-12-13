@@ -1,465 +1,334 @@
-/**
- * Types for the Dusk wallet discovery + provider API.
- *
- * Wallets are discovered through Dusk-specific window events and expose
- * an EIP-1193-like provider object. All RPC methods are Dusk-prefixed (`dusk_*`).
- */
-
-/** Base58 public Moonlight account identifier. */
-export type AccountId = string;
-
-/** Base58 Phoenix shielded receive address. */
-export type Address = string;
-
-/** Base-10, non-negative Lux amount string with u64 semantics. */
-export type LuxString = string;
-
-/**
- * Dusk wallet chain identifier (NOT Ethereum chain id).
- * Format: CAIP-2 `dusk:<id>` (e.g. `dusk:1`).
- */
+/** CAIP-2 Dusk chain identifier (e.g. `dusk:1`, `dusk:2`). */
 export type ChainId = string;
 
-/** Optional gas limit and price override for a wallet transaction. */
-export type Gas =
-  | {
-      /** gas limit in Lux (decimal string) */
-      limit: LuxString;
-      /** gas price in Lux (decimal string) */
-      price: LuxString;
-    }
-  | null
-  | undefined;
+/** Moonlight public account identifier (96-byte Base58 public key). */
+export type AccountId = string;
 
-/** Transaction result returned by wallet submission methods. */
-export type TxResult = {
-  /** tx hash string (as produced by the protocol driver) */
-  hash: string;
-  /** nonce as decimal string (only present for public/Moonlight txs) */
-  nonce?: string;
-};
+/** Shielded Phoenix receive address string. */
+export type Address = string;
 
-/**
- * Transaction execution status as observed from the node.
- *
- * - `executed`: included + processed by the node (best-effort)
- * - `failed`: executed event indicates an error (best-effort)
- * - `timeout`: timed out waiting for the executed event
- */
-export type TxWaitStatus = "executed" | "failed" | "timeout";
+/** Canonical 32-byte contract identifier (`0x` + 64 lowercase hex characters). */
+export type ContractId = string;
 
-/** Options for waiting on transaction execution. */
-export type WaitForTxOptions = {
-  /** How long to wait before returning a `timeout` receipt. Default: 60_000ms. */
-  timeoutMs?: number;
-  /** AbortSignal to cancel the wait. */
-  signal?: AbortSignal;
-};
+/** Canonical 32-byte transaction hash (64 lowercase hex characters). */
+export type TxHash = string;
 
-/**
- * Receipt-like result returned by `tx.wait()` / `dusk.waitForTxReceipt()`.
- *
- * NOTE: this is **best-effort** and depends on the node event payload format.
- */
-export type TxWaitReceipt = {
-  hash: string;
-  status: TxWaitStatus;
-  /**
-   * `true` for recognized success, `false` for recognized failure or timeout,
-   * and `null` when an execution event has an unrecognized payload.
-   * Use `status` to distinguish failure from timeout.
-   */
-  ok: boolean | null;
-  /** Optional error string when execution is not known to have succeeded. */
-  error?: string;
-  /** Raw executed event (headers + payload) when available */
-  event?: unknown;
-};
+/** Atomic Dusk amount in Lux formatted as an unsigned decimal integer string (`1 DUSK = 1e9 Lux`). */
+export type LuxString = string;
 
-/**
- * High-level transaction lifecycle updates emitted by a {@link TxHandle}.
- *
- * - `submitted`: the wallet returned a tx hash (tx accepted for processing)
- * - `executing`: we've started waiting for the node's `Executed` event
- * - `executed` / `failed`: definitive cached outcomes
- * - `timeout`: one wait attempt timed out; a retry transitions back to `executing`
- */
-export type TxStatus = "submitted" | "executing" | "executed" | "failed" | "timeout";
+/** Accepted binary input encodings at public API boundaries. */
+export type ByteLike = Uint8Array | ArrayBuffer | readonly number[] | string;
 
-/** Status notification emitted by a submitted transaction handle. */
-export type TxStatusUpdate =
-  | { status: "submitted"; hash: string; nonce: string }
-  | { status: "executing"; hash: string }
-  | { status: "executed" | "failed" | "timeout"; hash: string; receipt: TxWaitReceipt };
+/** Supported transport categories for Dusk wallet providers. */
+export type DuskProviderTransport = "extension" | "web" | "mobile" | "custom";
 
-/**
- * A submitted tx result enhanced with helpers to wait for execution.
- *
- * This is similar to `viem`'s `waitForTransactionReceipt`, but bundled with
- * the tx hash so examples can stay tight.
- */
-export type TxOrigin = {
-  readonly providerId: string | null;
-  readonly selectionEpoch: number;
-  readonly networkEpoch: number;
-  readonly chainId: ChainId | null;
-  readonly nodeUrl: string;
-};
+/** Immutable identity metadata for an available Dusk wallet provider. */
+export type DuskProviderInfo = Readonly<{
+  uuid: string;
+  name: string;
+  icon: string;
+  rdns: string;
+  transport: DuskProviderTransport;
+}>;
 
-export type TxHandle = TxResult & {
-  /** Immutable submission context used for execution tracking. */
-  readonly origin: TxOrigin;
-
-  /** Wait until the tx is executed (or timeout). */
-  wait(options?: WaitForTxOptions): Promise<TxWaitReceipt>;
-  /** Alias for `wait()` */
-  waitExecuted(options?: WaitForTxOptions): Promise<TxWaitReceipt>;
-
-  /**
-   * Subscribe to lifecycle updates for this tx.
-   *
-   * The handler is called immediately with the current status.
-   * Returns an `unsubscribe()` function.
-   */
-  onStatus(handler: (update: TxStatusUpdate) => void): () => void;
-};
-
-/** Public account balance response returned by the wallet. */
-export type BalanceResult = {
-  /** nonce as decimal string */
-  nonce: string;
-  /** balance in Lux (decimal string) */
-  value: LuxString;
-};
-
-/** Gas-price statistics returned by a node or wallet provider. */
-export type GasPriceResult = {
-  /** average gas price in Lux (decimal string) */
-  average: LuxString;
-  /** max gas price in Lux (decimal string) */
-  max: LuxString;
-  /** median gas price in Lux (decimal string) */
-  median: LuxString;
-  /** min gas price in Lux (decimal string) */
-  min: LuxString;
-};
-
-/** Byte input accepted by signing and contract-call helpers. */
-export type ByteLike = string | number[] | Uint8Array | ArrayBuffer;
-
-/** Parameters for a Moonlight or Phoenix transfer. */
-export type SendTransferParams = {
-  kind: "transfer";
-  /**
-   * Choose Moonlight (public) or Phoenix (shielded) transaction model.
-   */
-  privacy: PrivacyMode;
-  to: AccountId | Address;
-  amount: LuxString;
-  memo?: string;
-  gas?: Gas;
-};
-
-/** Transaction privacy model: Moonlight public account or Phoenix shielded notes. */
-export type PrivacyMode = "public" | "shielded";
-
-/** Parameters for a wallet-mediated contract call. */
-export type SendContractCallParams = {
-  kind: "contract_call";
-  /** Choose Moonlight (public) or Phoenix (shielded) transaction model. */
-  privacy: PrivacyMode;
-  contractId: string | number[] | Uint8Array; // must be 32 bytes
-  fnName: string;
-  fnArgs: ByteLike;
-  amount?: LuxString;
-  /** Contract-call deposit picked up by the called contract. */
-  deposit?: LuxString;
-  gas?: Gas;
-  /**
-   * OPTIONAL: extra decoded info shown to the user in the approval UI.
-   * The wallet treats this as opaque JSON.
-   */
-  display?: unknown;
-};
-
-/** Union of transaction kinds supported by `dusk_sendTransaction`. */
-export type SendTransactionParams = SendTransferParams | SendContractCallParams;
-
-/** Asset-watch request accepted by wallets that support `dusk_watchAsset`. */
-export type WatchAssetParams =
-  | {
-      type: "DRC20";
-      options: {
-        /** 0x-prefixed 32-byte contract id */
-        contractId: string | number[] | Uint8Array;
-        /** Optional image URL hint (may be ignored by the wallet) */
-        image?: string;
-      };
-    }
-  | {
-      type: "DRC721";
-      options: {
-        /** 0x-prefixed 32-byte contract id */
-        contractId: string | number[] | Uint8Array;
-        /** Token id as u64 decimal string */
-        tokenId: string | bigint;
-        /** Optional image URL hint (may be ignored by the wallet) */
-        image?: string;
-      };
-    };
-
-/**
- * Switch the wallet's selected network (aka "chain").
- *
- * The wallet accepts either:
- * - `{ chainId: "dusk:1" }` for known presets, OR
- * - `{ nodeUrl: "https://..." }` for a custom node.
- *
- * The wallet exposes this RPC as `dusk_switchNetwork`.
- */
-export type SwitchChainParams = {
-  /** Preset chain id like "dusk:1" (mainnet), "dusk:2" (testnet) ... */
-  chainId?: ChainId;
-  /** Custom network node URL */
+/** Connected wallet network identity. */
+export type DuskNetwork = Readonly<{
+  chainId: ChainId;
   nodeUrl?: string;
-};
+  networkName?: string;
+}>;
 
-/** Public profile record exposed to an origin after wallet approval. */
-export type DuskProfile = {
-  /** Opaque profile id scoped to this wallet/provider. */
+/** Wallet profile exposed to a connected dApp. */
+export type DuskProfile = Readonly<{
   profileId: string;
-  /** Public account id for this profile. */
   account: AccountId;
-  /** Shareable shielded receive address, only present when explicitly approved. */
   shieldedAddress?: Address;
-  /**
-   * The account's `.dusk` name, sent only after the wallet checked that it points to `account`.
-   * Display only: resolve the name yourself before relying on it.
-   */
   name?: string;
-};
+}>;
 
-/** Options for requesting profile access from the wallet. */
-export type ConnectOptions = {
-  /**
-   * Request the selected profile's shareable shielded receive address as part
-   * of the connection approval.
-   */
-  shieldedReceiveAddress?: boolean;
-  /** Optional user-facing reason shown by wallets that support scoped prompts. */
-  reason?: string;
-  /** Optional user-facing label shown by wallets that support scoped prompts. */
-  label?: string;
-};
-
-/** Parameters for explicitly requesting a shareable Phoenix receive address. */
-export type RequestShieldedAddressParams = {
-  /**
-   * Optional UX context shown by the wallet during approval.
-   * Example: "payment_request".
-   */
-  reason?: string;
-  /** Optional user-facing label for the address request. */
-  label?: string;
-  /** Optional public account context when the wallet supports account-scoped shielded addresses. */
-  account?: AccountId;
-};
-
-/** Structured response for an approved shielded-address request. */
-export type RequestShieldedAddressResult = {
-  /** Shareable shielded receive address approved by the user for this origin/request. */
-  address: Address;
-  account?: AccountId;
-  profileId?: string;
-  chainId?: ChainId;
-};
-
-/** Compatibility response for shielded-address requests. */
-export type RequestShieldedAddressResponse = Address | RequestShieldedAddressResult;
+/** Wire payload emitted by `duskNodeChanged` and exposed on `provider.node`. */
+export type DuskNodePayload = Readonly<{
+  chainId: ChainId;
+  nodeUrl: string;
+  networkName?: string;
+}>;
 
 /**
- * Convenience preset ids understood by the wallet's switch RPC.
- *
- * NOTE: These are Dusk Wallet *presets* (not EVM chain ids). They are only
- * meaningful in the context of `dusk_switchNetwork`.
+ * Expected wallet context pinned on signing and sending operations.
+ * Checked locally before dispatch and atomically inside the wallet before signing.
  */
-export const DUSK_CHAIN_PRESETS = {
-  local: "dusk:0",
-  mainnet: "dusk:1",
-  testnet: "dusk:2",
-  devnet: "dusk:3",
-} as const;
+export type ExpectedContext = Readonly<{
+  account?: AccountId;
+  chainId?: ChainId;
+}>;
 
-/** Known wallet network preset id. */
-export type DuskChainPresetId = (typeof DUSK_CHAIN_PRESETS)[keyof typeof DUSK_CHAIN_PRESETS];
+/**
+ * Discriminated wallet session state.
+ * Illegal combinations (such as disconnected with stale profiles) are unrepresentable.
+ */
+export type DuskSession =
+  | Readonly<{ status: "disconnected" }>
+  | Readonly<{ status: "locked"; network: DuskNetwork | null }>
+  | Readonly<{
+      status: "connected";
+      profile: DuskProfile;
+      profiles: readonly [DuskProfile, ...DuskProfile[]];
+      network: DuskNetwork | null;
+    }>;
 
-/** JSON-RPC-like request shape accepted by a Dusk provider. */
+/** Static capability declaration returned by `dusk_getCapabilities`. */
+export type DuskProviderCapabilities = Readonly<{
+  provider: string;
+  walletVersion?: string;
+  chainId?: ChainId;
+  nodeUrl?: string;
+  networkName?: string;
+  methods?: readonly string[];
+  txKinds?: readonly ("transfer" | "contract_call")[];
+  limits?: Readonly<{
+    maxFnArgsBytes?: number;
+    maxFnNameChars?: number;
+    maxMemoBytes?: number;
+  }>;
+  features?: Readonly<{
+    shieldedRead?: boolean;
+    shieldedRecipients?: boolean;
+    shieldedReceiveAddress?: boolean;
+    signMessage?: boolean;
+    signTypedData?: boolean;
+    signTypedDataVersions?: readonly number[];
+    signAuth?: boolean;
+    contractCallPrivacy?: boolean;
+    watchAsset?: boolean;
+  }>;
+}>;
+
+/** Immutable snapshot exposed by {@link DuskWallet.state} and delivered to subscribers. */
+export type DuskWalletState = Readonly<{
+  ready: boolean;
+  providers: readonly DuskProviderInfo[];
+  selectedProvider: DuskProviderInfo | null;
+  preferredProviderMissing: boolean;
+  session: DuskSession;
+  capabilities: DuskProviderCapabilities | null;
+}>;
+
+/** Low-level RPC request passed to a {@link DuskProvider}. */
 export type DuskRpcRequest = {
   method: string;
   params?: unknown;
+  expected?: ExpectedContext;
 };
 
-/** Wallet metadata advertised during provider discovery. */
-export type DuskProviderInfo = {
-  /** Provider-instance UUIDv4, stable only for this page/provider lifetime. */
-  uuid: string;
-  /** Human-friendly wallet name shown in pickers. */
-  name: string;
-  /** Self-reported icon; the Connect modal renders only image data URIs. */
-  icon: string;
-  /** Stable, self-attested product identifier, e.g. "network.dusk.wallet". */
-  rdns: string;
-  /** @deprecated Ignored; first-seen discovery never sets a conflict flag. */
-  conflicted?: boolean;
-};
-
-/** Injected wallet provider interface used by dApps. */
+/** Low-level Dusk provider interface implemented by extensions and configured transports. */
 export interface DuskProvider {
-  /** true if this object is the Dusk Wallet provider */
   readonly isDusk: true;
-
-  /**
-   * Send a JSON-RPC-like request to the wallet.
-   */
   request<T = unknown>(args: DuskRpcRequest): Promise<T>;
-
-  /**
-   * Subscribe to provider events.
-   */
-  on(eventName: string, handler: (...args: any[]) => void): void;
-  once(eventName: string, handler: (...args: any[]) => void): void;
-  removeListener(eventName: string, handler: (...args: any[]) => void): void;
-  off(eventName: string, handler: (...args: any[]) => void): void;
-  removeAllListeners(eventName?: string): void;
-
-  /**
-   * Provider transport is the extension injection.
-   * If the provider exists, it is "connected" to the extension.
-   */
-  isConnected(): boolean;
-
-  /** Wallet chain id (CAIP-2) */
-  readonly chainId: ChainId | null;
-
-  /** Approved profile records visible to this origin. */
-  readonly profiles: DuskProfile[];
-
-  /** True after a successful connection approval for the current origin */
-  readonly isAuthorized: boolean;
+  on(event: string, handler: (...args: any[]) => void): void;
+  off(event: string, handler: (...args: any[]) => void): void;
+  once?(event: string, handler: (...args: any[]) => void): void;
+  removeListener?(event: string, handler: (...args: any[]) => void): void;
+  removeAllListeners?(event?: string): void;
+  readonly chainId?: ChainId | null;
+  readonly node?: DuskNodePayload | null;
+  readonly profiles?: readonly DuskProfile[];
+  readonly isAuthorized?: boolean;
 }
 
-/** Discovery event payload pairing wallet metadata with its provider object. */
-export type DuskProviderDetail = {
+/** Provider metadata paired with its underlying {@link DuskProvider}. */
+export type DuskProviderDetail = Readonly<{
   info: DuskProviderInfo;
   provider: DuskProvider;
+}>;
+
+/** Options for {@link DuskWallet.connect}. */
+export type ConnectOptions = {
+  /** Select and connect to this provider UUID in one synchronous user gesture. */
+  providerId?: string;
+  /** Also request shielded receive address disclosure during connect. */
+  shieldedReceiveAddress?: boolean;
+  /** Keep a web-wallet popup open across sequential non-terminal requests in this flow. */
+  keepOpenForFlow?: boolean;
 };
 
-/** Network details emitted when the wallet switches node or chain. */
-export type DuskNodeChangedPayload = {
-  chainId: ChainId;
-  nodeUrl: string;
-  networkName: string;
-};
-
-/** Capability snapshot advertised by a wallet provider. */
-export type DuskProviderCapabilities = {
-  provider: string;
-  walletVersion: string;
-  chainId: ChainId;
-  nodeUrl: string;
-  networkName: string;
-  methods: string[];
-  txKinds: string[];
-  limits: {
-    maxFnArgsBytes: number;
-    maxFnNameChars: number;
-    maxMemoBytes: number;
-  };
-  features: {
-    shieldedRead: boolean;
-    shieldedRecipients: boolean;
-    /**
-     * True when the wallet can prompt the user for a shareable shielded receive
-     * address via `dusk_requestShieldedAddress`.
-     */
-    shieldedReceiveAddress?: boolean;
-    signMessage: boolean;
-    /** Self-reported typed-data signing support; consumers must check it and handle RPC refusals. */
-    signTypedData?: boolean;
-    /** Self-reported protocol versions; Connect does not validate this array or gate signing requests. */
-    signTypedDataVersions?: number[];
-    signAuth: boolean;
-    contractCallPrivacy: boolean;
-    watchAsset?: boolean;
-  };
-};
-
-/** Strongly typed event payload map for wallet provider events. */
-export type DuskProviderEventMap = {
-  connect: { chainId: ChainId };
-  disconnect: { code: number; message: string };
-  profilesChanged: DuskProfile[];
-  chainChanged: ChainId;
-  duskNodeChanged: DuskNodeChangedPayload;
-};
-
-/** Reactive state snapshot maintained by the Connect wallet wrapper. */
-export type DuskWalletState = {
-  /** Whether at least one Dusk wallet provider has been discovered */
-  installed: boolean;
-  /** Selected wallet id, if any */
-  providerId: string | null;
-  /** Selected wallet metadata, if any */
-  providerInfo: DuskProviderInfo | null;
-  /** All discovered wallet providers */
-  availableProviders: DuskProviderInfo[];
-  /** Whether the origin is authorized/connected */
-  authorized: boolean;
-  /** Accounts derived from `profiles`. Convenience only; profiles are canonical. */
-  accounts: AccountId[];
-  /** Exposed profile pairs for this origin. May omit shieldedAddress unless explicitly approved. */
-  profiles: DuskProfile[];
-  /** Wallet chain id */
-  chainId: ChainId | null;
-  /** First profile account, derived from `selectedProfile`. Convenience only. */
-  selectedAddress: AccountId | null;
-  /** First exposed profile, if any. */
-  selectedProfile: DuskProfile | null;
-  /** Current node snapshot from capabilities or `duskNodeChanged`, if available */
-  node: DuskNodeChangedPayload | null;
-  /** Provider capability snapshot (if supported by the wallet) */
-  capabilities: DuskProviderCapabilities | null;
-  /** epoch ms */
-  lastUpdated: number;
-};
-
-/** Result of a low-level `dusk_signMessage` byte-signing request. */
-export type SignMessageResult = {
+/** Response returned by `dusk_requestShieldedAddress`. */
+export type ShieldedAddressResult = Readonly<{
+  address: Address;
   account: AccountId;
-  origin: string;
-  chainId: ChainId;
-  messageHash: string; // 0x...
-  messageLen: number;
-  signature: string; // 0x...
-  payload: string; // 0x...
+  profileId: string;
+  chainId?: ChainId;
+}>;
+
+/** Network switch target for {@link DuskWallet.ensureChain}. */
+export type SwitchChainParams =
+  | { chainId: ChainId; nodeUrl?: never }
+  | { nodeUrl: string; chainId?: never };
+
+/** Public Moonlight account balance and nonce. */
+export type PublicBalanceResult = Readonly<{
+  value: LuxString;
+  nonce?: string;
+}>;
+
+/** Network mempool gas-price statistics in Lux. */
+export type GasPriceStats = Readonly<{
+  average: LuxString;
+  max: LuxString;
+  median: LuxString;
+  min: LuxString;
+}>;
+
+/** Optional explicit gas override for a transaction. */
+export type TxGas = {
+  limit?: string | number | bigint;
+  price?: string | number | bigint;
 };
 
-/** Parameters for `dusk_signAuth`, the structured auth-signing flow. */
+/** Optional human-readable approval preview hints attached to a contract call. */
+export type ContractCallDisplay = {
+  title?: string;
+  action?: string;
+  summary?: string;
+  fields?: readonly { label: string; value: string }[];
+};
+
+/** Parameters for `dusk_sendTransaction` (transfer or contract call). */
+export type SendTransactionParams =
+  | {
+      kind: "transfer";
+      privacy: "public" | "shielded";
+      to: string;
+      amount: LuxString | bigint;
+      memo?: string;
+      gas?: TxGas;
+      expected?: ExpectedContext;
+    }
+  | {
+      kind: "contract_call";
+      privacy: "public" | "shielded";
+      contractId: ByteLike;
+      fnName: string;
+      fnArgs?: ByteLike;
+      amount?: LuxString | bigint;
+      deposit?: LuxString | bigint;
+      gas?: TxGas;
+      display?: ContractCallDisplay;
+      expected?: ExpectedContext;
+    };
+
+/** Submission result returned by `dusk_sendTransaction`. */
+export type TxResult = Readonly<{
+  hash: TxHash;
+  nonce?: string;
+  nullifiers?: readonly string[];
+}>;
+
+/** Parameters for `dusk_signMessage`. */
+export type SignMessageParams = {
+  message: ByteLike;
+  domain?: string;
+  expected?: ExpectedContext;
+};
+
+/** Signature result returned by `dusk_signMessage`. */
+export type SignMessageResult = Readonly<{
+  account: AccountId;
+  origin?: string;
+  chainId?: ChainId;
+  messageHash?: string;
+  messageLen?: number;
+  publicKeyHex?: string;
+  signature: string;
+  payload?: string;
+}>;
+
+/** Parameters for `dusk_signTypedData` (v1). */
+export type SignTypedDataParams = {
+  version?: 1;
+  domain: Record<string, unknown>;
+  types: Record<string, readonly { name: string; type: string }[]>;
+  primaryType: string;
+  message: Record<string, unknown>;
+  expected?: ExpectedContext;
+};
+
+/** Signature result returned by `dusk_signTypedData`. */
+export type SignTypedDataResult = Readonly<{
+  account: AccountId;
+  publicKeyHex?: string;
+  origin?: string;
+  chainId?: ChainId;
+  primaryType?: string;
+  digestHex?: string;
+  signature: string;
+}>;
+
+/** Parameters for `dusk_signAuth`. */
 export type SignAuthParams = {
+  domain?: string;
   nonce: string;
   statement?: string;
+  uri?: string;
+  issuedAt?: string;
   expiresAt?: string;
+  expected?: ExpectedContext;
 };
 
-/** Result of a structured `dusk_signAuth` request. */
-export type SignAuthResult = {
+/** Signature result returned by `dusk_signAuth`. */
+export type SignAuthResult = Readonly<{
   account: AccountId;
-  origin: string;
-  chainId: ChainId;
-  nonce: string;
-  issuedAt: string;
-  expiresAt: string;
-  message: string;
-  signature: string; // 0x...
-  payload: string; // 0x...
+  origin?: string;
+  chainId?: ChainId;
+  nonce?: string;
+  issuedAt?: string;
+  expiresAt?: string;
+  message?: string;
+  publicKeyHex?: string;
+  signature: string;
+  payload?: string;
+}>;
+
+/** Parameters for `dusk_watchAsset`. */
+export type WatchAssetParams = {
+  type: "DRC20" | "DRC721";
+  options: {
+    contractId: ByteLike;
+    symbol?: string;
+    decimals?: number;
+    name?: string;
+    tokenId?: string | bigint;
+  };
 };
+
+/** Parameters for `dusk_openPaymentLink`. */
+export type OpenPaymentLinkParams = {
+  link: string;
+};
+
+/** Decoded RUES transaction execution event. */
+export type TxExecutedEvent = Readonly<{
+  headers: Headers;
+  payload: unknown;
+}>;
+
+/** Options for waiting on a transaction execution event via RUES. */
+export type WaitForTxOptions = {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+};
+
+/** Discriminated on-chain transaction receipt returned by `waitForTx` and `TxHandle.wait`. */
+export type TxReceipt =
+  | Readonly<{ status: "executed"; hash: TxHash; event?: TxExecutedEvent }>
+  | Readonly<{ status: "failed"; hash: TxHash; error: string; event?: TxExecutedEvent }>
+  | Readonly<{ status: "unrecognized"; hash: TxHash; event?: TxExecutedEvent }>
+  | Readonly<{ status: "timeout"; hash: TxHash }>
+  | Readonly<{ status: "unavailable"; hash: TxHash; reason: string }>;
+
+/** Submitted contract-write handle supporting receipt observation. */
+export type TxHandle = Readonly<{
+  hash: TxHash;
+  nonce?: string;
+  network: DuskNetwork | null;
+  wait(opts?: WaitForTxOptions): Promise<TxReceipt>;
+}>;

@@ -1,87 +1,128 @@
-import { toBytes } from "./bytes.js";
-import { normalizeNodeUrl, normalizeTxHash, strip0x } from "./internal/normalize.js";
+import type {
+  AccountId,
+  ByteLike,
+  GasPriceStats,
+  PublicBalanceResult,
+  TxExecutedEvent,
+  TxReceipt,
+  WaitForTxOptions,
+} from "./types.js";
+import {
+  accountToHex,
+  normalizeContractId,
+  normalizeNodeUrl,
+  normalizeTxHash,
+  normalizeU64String,
+  strip0x,
+  toBytes,
+} from "./values.js";
 
 /** Options for low-level read-only contract calls through Rusk HTTP. */
 export type ContractCallOptions = {
-  /**
-   * If true, force feeder mode. If false, disable feeder mode.
-   * If omitted, the client will try without feeder and retry with feeder
-   * when the node asks for it.
-   */
+  /** Force (`true`) or disable (`false`) feeder mode; omit to auto-fallback on `"missing feed"`. */
   feeder?: boolean;
-
-  /** AbortSignal for the underlying fetch */
   signal?: AbortSignal;
 };
 
-/** Options for waiting on a RUES transaction execution event. */
-export type WaitForTxExecutedOptions = {
-  /**
-   * How long to wait for the tx to be executed before returning `null`.
-   * Default: 60_000ms.
-   */
+/** Options for querying account status or gas prices from Rusk HTTP. */
+export type NodeQueryOptions = {
+  signal?: AbortSignal;
   timeoutMs?: number;
-
-  /** AbortSignal to cancel the wait. */
-  signal?: AbortSignal;
 };
 
-/** RUES transaction execution event decoded by the node client. */
-export type TxExecutedEvent = {
-  /** RUES headers for the executed event */
-  headers: Headers;
-  /** Decoded payload if JSON, otherwise a Uint8Array */
-  payload: unknown;
-};
+/** Immutable Rusk HTTP & RUES node client. */
+export type DuskNodeClient = Readonly<{
+  readonly baseUrl: string;
+  contractCall(
+    contractId: ByteLike,
+    fnName: string,
+    body: ByteLike,
+    opts?: ContractCallOptions
+  ): Promise<Uint8Array>;
+  getPublicBalance(account: AccountId, opts?: NodeQueryOptions): Promise<PublicBalanceResult>;
+  getGasPrice(opts?: NodeQueryOptions & { maxTransactions?: number }): Promise<GasPriceStats>;
+  waitForTx(hash: string, opts?: WaitForTxOptions): Promise<TxReceipt>;
+}>;
 
-/** Minimal node client used by Connect read helpers. */
-export type DuskNodeClient = {
-  /** Resolved base URL (no trailing slash) */
-  getBaseUrl(): string;
-
-  /** Return an equivalent client pinned to one base URL, when supported. */
-  pin?(baseUrl?: string): DuskNodeClient;
-
-  /**
-   * Call a contract endpoint via Rusk HTTP.
-   *
-   * @returns raw bytes (RKYV) returned by the node.
-   */
-  contractCall(contractId: string, fnName: string, body: Uint8Array | ArrayBuffer | number[] | string, opts?: ContractCallOptions): Promise<Uint8Array>;
-
-  /**
-   * Wait until a tx hash is reported as **Executed** by the node (RUES).
-   *
-   * This is the lightweight, event-driven alternative to polling `/on/graphql/query`.
-   *
-   * Returns `null` on timeout.
-   */
-  waitForTxExecuted(hash: string, opts?: WaitForTxExecutedOptions): Promise<TxExecutedEvent | null>;
-};
-
-
-// ------------------------------
-// Fetch retry (read-only contract calls)
-// ------------------------------
-
-
-function normalizeContractIdForUrl(contractId: string): string {
-  return strip0x(String(contractId || "").trim());
-}
-
-function shouldRetryWithFeeder(text: string): boolean {
-  const t = String(text || "");
-  // Nodes have historically returned error strings like "missing feed".
-  // Some render it with spacing... keep it lenient.
-  return /missing\s+feed/i.test(t) || /M\s*i\s*s\s*s\s*i\s*n\s*g\s+f\s*e\s*e\s*d/i.test(t);
-}
-
-// RUES is the node event-streaming protocol.
-// We keep a tiny, dependency-free implementation here.
-//
-// Reference implementation: @dusk/w3sper (Deno + Browsers)
+const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
 const RUES_VERSION = "1.0.0-rc.0";
 const RUES_KEEP_ALIVE_MS = 30_000;
+const JSON_TOKEN_RE = /"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
+const JSON_SCAN_RE = /"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[{}[\]:,]/g;
+
+function shouldRetryWithFeeder(text: string): boolean {
+  return /missing\s+feed/i.test(text) || /M\s*i\s*s\s*s\s*i\s*n\s*g\s+f\s*e\s*e\s*d/i.test(text);
+}
+
+function hasDuplicateTopLevelKey(text: string): boolean {
+  let depth = 0;
+  let expectingKey = false;
+  const seen = new Set<string>();
+  const tokens = text.match(JSON_SCAN_RE) ?? [];
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    if (tok === "{") {
+      depth++;
+      if (depth === 1) expectingKey = true;
+    } else if (tok === "}") {
+      depth--;
+    } else if (tok === "[") {
+      depth++;
+    } else if (tok === "]") {
+      depth--;
+    } else if (depth === 1 && tok === ",") {
+      expectingKey = true;
+    } else if (depth === 1 && expectingKey && tok.startsWith('"') && tokens[i + 1] === ":") {
+      const key = JSON.parse(tok) as string;
+      if (seen.has(key)) return true;
+      seen.add(key);
+      expectingKey = false;
+    }
+  }
+  return false;
+}
+
+function parseLosslessJsonObject(text: string, errorMessage: string): Record<string, unknown> {
+  const quoted = text.replace(JSON_TOKEN_RE, (token) =>
+    token.startsWith('"') ? token : `"${token}"`
+  );
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(quoted);
+  } catch {
+    throw new Error(errorMessage);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || hasDuplicateTopLevelKey(text)) {
+    throw new Error(errorMessage);
+  }
+  return parsed as Record<string, unknown>;
+}
+
+async function fetchWithRetry(
+  f: typeof fetch,
+  url: string,
+  init: RequestInit,
+  signal?: AbortSignal
+): Promise<Response> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const res = await f(url, init);
+      if (res.ok || attempt === 2 || !RETRYABLE_STATUSES.has(res.status)) return res;
+      try {
+        await res.body?.cancel?.();
+      } catch {
+        // ignore cancel failure
+      }
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      lastError = err;
+      if (attempt === 2) throw err;
+    }
+    await new Promise((r) => setTimeout(r, 250 * 2 ** attempt));
+  }
+  throw lastError instanceof Error ? lastError : new Error("Node request failed");
+}
 
 function toWsUrl(baseUrl: string): string {
   const u = new URL(baseUrl);
@@ -92,36 +133,70 @@ function toWsUrl(baseUrl: string): string {
   return u.toString();
 }
 
-function parseRuesFrame(data: ArrayBuffer): { headers: Headers; payload: unknown } {
-  // RUES frame format:
-  // [u32 LE headers_len][headers_json_bytes][body_bytes]
+function parseRuesFrame(data: ArrayBuffer): TxExecutedEvent {
   const view = new DataView(data);
   if (view.byteLength < 4) throw new Error("Invalid RUES frame");
   const headersLen = view.getUint32(0, true);
   if (4 + headersLen > view.byteLength) throw new Error("Invalid RUES headers length");
 
-  const headersBytes = new Uint8Array(data, 4, headersLen);
-  let headerPairs: any = [];
+  let headerPairs: [string, string][] = [];
   try {
-    headerPairs = JSON.parse(new TextDecoder().decode(headersBytes));
+    headerPairs = JSON.parse(new TextDecoder().decode(new Uint8Array(data, 4, headersLen)));
   } catch {
     headerPairs = [];
   }
-
   const headers = new Headers(headerPairs);
   const body = new Uint8Array(data, 4 + headersLen);
   const ct = String(headers.get("content-type") || "");
 
-  // Rusk may omit the content type for JSON execution events.
   if (/json/i.test(ct) || body[0] === 0x7b || body[0] === 0x5b) {
     try {
       return { headers, payload: JSON.parse(new TextDecoder().decode(body)) };
     } catch {
-      // fall through
+      // fall through to raw bytes
     }
   }
-
   return { headers, payload: body };
+}
+
+function interpretTxEvent(hash: string, event: TxExecutedEvent): TxReceipt {
+  const payload = event.payload;
+  if (!payload || typeof payload !== "object" || payload instanceof Uint8Array) {
+    return Object.freeze({ status: "unrecognized", hash, event });
+  }
+  const rec = payload as Record<string, unknown>;
+  const resultRec =
+    rec.result && typeof rec.result === "object" && !Array.isArray(rec.result)
+      ? (rec.result as Record<string, unknown>)
+      : null;
+
+  const rawErr = rec.err ?? rec.error ?? resultRec?.err ?? resultRec?.error;
+  const explicitlyFailed =
+    rec.success === false ||
+    resultRec?.success === false ||
+    (rawErr !== undefined && rawErr !== null);
+
+  if (explicitlyFailed) {
+    const error =
+      typeof rawErr === "string"
+        ? rawErr
+        : rawErr && typeof rawErr === "object" && typeof (rawErr as { message?: unknown }).message === "string"
+          ? (rawErr as { message: string }).message
+          : rawErr
+            ? JSON.stringify(rawErr)
+            : "Transaction execution failed";
+    return Object.freeze({ status: "failed", hash, error, event });
+  }
+
+  if (
+    rec.success === true ||
+    resultRec?.success === true ||
+    (Object.prototype.hasOwnProperty.call(rec, "err") && rec.err === null)
+  ) {
+    return Object.freeze({ status: "executed", hash, event });
+  }
+
+  return Object.freeze({ status: "unrecognized", hash, event });
 }
 
 async function subscribeRues(
@@ -130,19 +205,16 @@ async function subscribeRues(
   sessionId: string,
   signal?: AbortSignal
 ): Promise<void> {
-  const headers = new Headers();
-  headers.set("rusk-version", RUES_VERSION);
-  headers.set("rusk-session-id", sessionId);
-
-  const init: RequestInit = { method: "GET", headers };
-  if (signal) init.signal = signal;
-
+  const headers = new Headers({
+    "rusk-version": RUES_VERSION,
+    "rusk-session-id": sessionId,
+  });
+  const init: RequestInit = { method: "GET", headers, ...(signal ? { signal } : {}) };
   const res = await f(url, init);
   if (!res.ok) {
     const txt = await res.text().catch(() => "");
     throw new Error(txt || `Unable to subscribe (${res.status} ${res.statusText})`);
   }
-  // Subscription is established server-side; we don't need the body.
   try {
     await res.body?.cancel();
   } catch {
@@ -150,190 +222,199 @@ async function subscribeRues(
   }
 }
 
-/** Create a lightweight Rusk HTTP/RUES client for contract reads and tx waits. */
+function querySignal(opts?: NodeQueryOptions): AbortSignal | undefined {
+  if (opts?.signal) return opts.signal;
+  if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+    return AbortSignal.timeout(opts?.timeoutMs ?? 10_000);
+  }
+  return undefined;
+}
+
+/** Create an immutable Rusk HTTP/RUES client pinned to one validated `baseUrl`. */
 export function createDuskNodeClient(opts: {
-  /** Base URL, e.g. https://testnet.nodes.dusk.network */
-  baseUrl: string | (() => string);
-  /** Optional fetch implementation for tests */
+  baseUrl: string;
   fetch?: typeof fetch;
 }): DuskNodeClient {
+  const baseUrl = normalizeNodeUrl(opts?.baseUrl);
+  if (!baseUrl) {
+    throw new TypeError(
+      "DuskNodeClient: invalid baseUrl (expected HTTPS or loopback HTTP without credentials, query, or fragment)"
+    );
+  }
   const f = opts.fetch ?? fetch;
 
-  const getBaseUrl = () => {
-    const u = typeof opts.baseUrl === "function" ? opts.baseUrl() : opts.baseUrl;
-    const base = normalizeNodeUrl(u);
-    if (!base) throw new TypeError("DuskNodeClient: invalid baseUrl (expected HTTPS or HTTP on loopback without credentials, query or fragment)");
-    return base;
-  };
-
-  const contractCall: DuskNodeClient["contractCall"] = async (contractId, fnName, body, callOpts = {}) => {
-    const base = getBaseUrl();
-    const cid = normalizeContractIdForUrl(contractId);
-    const url = `${base}/on/contracts:${cid}/${String(fnName)}`;
-
-    const headers = new Headers();
-    headers.set("Content-Type", "application/octet-stream");
-    // Be explicit: the SDK expects raw RKYV bytes back.
-    headers.set("Accept", "application/octet-stream");
-
+  const contractCall: DuskNodeClient["contractCall"] = async (
+    contractId,
+    fnName,
+    body,
+    callOpts = {}
+  ) => {
+    const cid = strip0x(normalizeContractId(contractId));
+    const url = `${baseUrl}/on/contracts:${cid}/${String(fnName)}`;
     const bodyBytes = toBytes(body);
+    const bodyArrayBuffer = (bodyBytes.buffer as ArrayBuffer).slice(
+      bodyBytes.byteOffset,
+      bodyBytes.byteOffset + bodyBytes.byteLength
+    );
 
-    // Some TS lib combinations (DOM + older Node fetch typings) don't accept Uint8Array as
-    // `RequestInit.body` even though it works at runtime. Normalize to an ArrayBuffer slice.
-    const _buf = bodyBytes.buffer as ArrayBuffer;
-    const bodyArrayBuffer = _buf.slice(bodyBytes.byteOffset, bodyBytes.byteOffset + bodyBytes.byteLength);
-
-    const doFetch = async (feeder: boolean) => {
-      if (feeder) headers.set("Rusk-feeder", "true");
-      else headers.delete("Rusk-feeder");
-
+    const doFetch = async (feeder: boolean): Promise<Response> => {
+      const headers = new Headers({
+        "Content-Type": "application/octet-stream",
+        Accept: "application/octet-stream",
+        ...(feeder ? { "Rusk-feeder": "true" } : {}),
+      });
       const init: RequestInit = {
         method: "POST",
         headers,
         body: bodyArrayBuffer,
+        ...(callOpts.signal ? { signal: callOpts.signal } : {}),
       };
-      if (callOpts.signal) init.signal = callOpts.signal;
-// Retry a couple of times on transient gateway errors (testnet gateways can be flaky).
-const retryable = [429, 502, 503, 504];
-for (let i = 0; i < 3; i++) {
-  try {
-    const res = await f(url, init);
-    if (res.ok || i === 2 || !retryable.includes(res.status)) return res;
-    try { res.body?.cancel?.(); } catch { /* ignore */ }
-  } catch (e) {
-    // Abort should not retry.
-    if (callOpts.signal?.aborted) throw e;
-    if (i === 2) throw e;
-  }
-  await new Promise((r) => setTimeout(r, 250 * 2 ** i));
-}
-// Should never get here.
-return await f(url, init);
+      return fetchWithRetry(f, url, init, callOpts.signal);
     };
 
-    // Respect explicit feeder choice.
-    if (callOpts.feeder === true) {
-      const res = await doFetch(true);
-      if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
-      return new Uint8Array(await res.arrayBuffer());
-    }
-    if (callOpts.feeder === false) {
-      const res = await doFetch(false);
+    if (callOpts.feeder === true || callOpts.feeder === false) {
+      const res = await doFetch(callOpts.feeder);
       if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
       return new Uint8Array(await res.arrayBuffer());
     }
 
-    // Auto fallback: try non-feeder first.
     let res = await doFetch(false);
     if (!res.ok) {
       const txt = await res.text();
-      if (shouldRetryWithFeeder(txt)) {
-        res = await doFetch(true);
-        if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
-      } else {
-        throw new Error(txt || `HTTP ${res.status}`);
-      }
+      if (!shouldRetryWithFeeder(txt)) throw new Error(txt || `HTTP ${res.status}`);
+      res = await doFetch(true);
+      if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
     }
-
     return new Uint8Array(await res.arrayBuffer());
   };
 
-  const waitForTxExecuted: DuskNodeClient["waitForTxExecuted"] = async (hash, waitOpts = {}) => {
-    const base = getBaseUrl();
-    const tx = normalizeTxHash(hash);
+  const getPublicBalance: DuskNodeClient["getPublicBalance"] = async (account, queryOpts) => {
+    const key = String(account ?? "").trim();
+    accountToHex(key); // validates 96-byte Base58 Moonlight key
+    const sig = querySignal(queryOpts);
+    const res = await f(`${baseUrl}/on/account:${encodeURIComponent(key)}/status`, {
+      method: "POST",
+      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: "{}",
+      ...(sig ? { signal: sig } : {}),
+    });
+    if (!res.ok) throw new Error(`Failed to fetch public balance (HTTP ${res.status})`);
+    const body = parseLosslessJsonObject(await res.text(), "Invalid account status JSON");
+    const value = normalizeU64String(body.balance, "balance");
+    const nonce =
+      body.nonce !== undefined && body.nonce !== null
+        ? normalizeU64String(body.nonce, "nonce")
+        : undefined;
+    return Object.freeze({ value, ...(nonce !== undefined ? { nonce } : {}) });
+  };
 
+  const getGasPrice: DuskNodeClient["getGasPrice"] = async (queryOpts) => {
+    const sig = querySignal(queryOpts);
+    const maxTx =
+      typeof queryOpts?.maxTransactions === "number" &&
+      Number.isFinite(queryOpts.maxTransactions) &&
+      queryOpts.maxTransactions > 0
+        ? Math.floor(queryOpts.maxTransactions)
+        : null;
+    const res = await f(`${baseUrl}/on/blocks/gas-price`, {
+      method: "POST",
+      headers: { Accept: "application/json" },
+      ...(maxTx !== null ? { body: String(maxTx) } : {}),
+      ...(sig ? { signal: sig } : {}),
+    });
+    if (!res.ok) throw new Error(`Failed to fetch gas price (HTTP ${res.status})`);
+    const body = parseLosslessJsonObject(await res.text(), "Invalid gas-price JSON");
+    return Object.freeze({
+      average: normalizeU64String(body.average, "gasPrice.average"),
+      max: normalizeU64String(body.max, "gasPrice.max"),
+      median: normalizeU64String(body.median, "gasPrice.median"),
+      min: normalizeU64String(body.min, "gasPrice.min"),
+    });
+  };
+
+  const waitForTx: DuskNodeClient["waitForTx"] = async (hash, waitOpts = {}) => {
+    const tx = normalizeTxHash(hash);
+    const signal = waitOpts.signal;
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason ?? "Aborted"));
+    }
     if (typeof WebSocket === "undefined") {
-      throw new Error("waitForTxExecuted requires WebSocket support (browser environment)");
+      return Object.freeze({
+        status: "unavailable",
+        hash: tx,
+        reason: "WebSocket is unavailable in this environment",
+      });
     }
 
-    const timeoutMs = Number(waitOpts.timeoutMs ?? 60_000);
-    const signal = waitOpts.signal;
+    const timeoutMs = Math.max(1, Number(waitOpts.timeoutMs ?? 60_000));
+    const wsUrl = toWsUrl(baseUrl);
+    const topicUrl = `${baseUrl}/on/transactions:${tx}/Executed`;
 
-    const wsUrl = toWsUrl(base);
-    const topicUrl = `${base}/on/transactions:${tx}/Executed`;
-
-    // Best-effort event-driven wait: open a fresh session, subscribe to the tx topic,
-    // then resolve on the first matching event.
-    return await new Promise<TxExecutedEvent | null>((resolve, reject) => {
+    return new Promise<TxReceipt>((resolve, reject) => {
       let finished = false;
       let sessionId: string | null = null;
-      let keepAliveId: any;
-      let timeoutId: any;
+      let keepAliveId: ReturnType<typeof setInterval> | null = null;
+      let timeoutId: ReturnType<typeof setTimeout> | null = null;
 
-      const ws = new WebSocket(wsUrl);
-      const subscriptionController = new AbortController();
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(wsUrl);
+      } catch (err) {
+        resolve(
+          Object.freeze({
+            status: "unavailable",
+            hash: tx,
+            reason: err instanceof Error ? err.message : String(err),
+          })
+        );
+        return;
+      }
+
+      const subController = new AbortController();
       ws.binaryType = "arraybuffer";
 
       const cleanup = () => {
         if (finished) return;
         finished = true;
-
-        if (timeoutId) clearTimeout(timeoutId);
-        if (keepAliveId) clearInterval(keepAliveId);
-        subscriptionController.abort();
-
+        if (timeoutId !== null) clearTimeout(timeoutId);
+        if (keepAliveId !== null) clearInterval(keepAliveId);
+        subController.abort();
         try {
           ws.close();
         } catch {
           // ignore
         }
-
-        if (signal) signal.removeEventListener("abort", onAbort);
+        signal?.removeEventListener("abort", onAbort);
       };
 
-      const fail = (err: unknown) => {
+      const unavailable = (reason: string) => {
+        if (finished) return;
         cleanup();
-        reject(err instanceof Error ? err : new Error(String(err)));
+        resolve(Object.freeze({ status: "unavailable", hash: tx, reason }));
       };
 
       const onAbort = () => {
-        fail(signal?.reason ?? new Error("Aborted"));
+        if (finished) return;
+        cleanup();
+        const reason = signal?.reason;
+        reject(reason instanceof Error ? reason : new Error(String(reason ?? "Aborted")));
       };
 
-      if (signal) {
-        if (signal.aborted) {
-          onAbort();
-          return;
-        }
-        signal.addEventListener("abort", onAbort, { once: true });
-      }
+      signal?.addEventListener("abort", onAbort, { once: true });
 
       timeoutId = setTimeout(() => {
         cleanup();
-        resolve(null);
+        resolve(Object.freeze({ status: "timeout", hash: tx }));
       }, timeoutMs);
 
-      ws.addEventListener("error", () => fail(new Error("RUES websocket error")));
-      ws.addEventListener("close", () => {
-        // If we already resolved/rejected, ignore.
-        if (finished) return;
-        fail(new Error("RUES websocket closed"));
-      });
-
-      const handleFrame = (data: ArrayBuffer) => {
-        const { headers, payload } = parseRuesFrame(data);
-        const location = headers.get("content-location");
-        if (!location) return;
-
-        let pathname: string;
-        try {
-          pathname = new URL(location, base).pathname.toLowerCase();
-        } catch {
-          return;
-        }
-        if (pathname !== `/on/transactions:${tx}/executed`) return;
-
-        cleanup();
-        resolve({ headers, payload });
-      };
+      ws.addEventListener("error", () => unavailable("RUES websocket error"));
+      ws.addEventListener("close", () => unavailable("RUES websocket closed"));
 
       ws.addEventListener("message", async (ev) => {
         if (finished) return;
         try {
-          // The first ws message is the session id (string) in RUES.
           if (!sessionId) {
             sessionId = typeof ev.data === "string" ? ev.data : String(ev.data);
-
             keepAliveId = setInterval(() => {
               try {
                 if (ws.readyState === WebSocket.OPEN) ws.send("");
@@ -341,20 +422,28 @@ return await f(url, init);
                 // ignore
               }
             }, RUES_KEEP_ALIVE_MS);
-
-            await subscribeRues(f, topicUrl, sessionId, subscriptionController.signal);
+            await subscribeRues(f, topicUrl, sessionId, subController.signal);
             return;
           }
-
-          if (ev.data instanceof ArrayBuffer) handleFrame(ev.data);
-        } catch (e) {
-          fail(e);
+          if (!(ev.data instanceof ArrayBuffer)) return;
+          const event = parseRuesFrame(ev.data);
+          const location = event.headers.get("content-location");
+          if (!location) return;
+          let pathname: string;
+          try {
+            pathname = new URL(location, baseUrl).pathname.toLowerCase();
+          } catch {
+            return;
+          }
+          if (pathname !== `/on/transactions:${tx}/executed`) return;
+          cleanup();
+          resolve(interpretTxEvent(tx, event));
+        } catch (err) {
+          unavailable(err instanceof Error ? err.message : String(err));
         }
       });
     });
   };
 
-  const pin = (baseUrl = getBaseUrl()) => createDuskNodeClient({ baseUrl, fetch: f });
-
-  return { getBaseUrl, pin, contractCall, waitForTxExecuted };
+  return Object.freeze({ baseUrl, contractCall, getPublicBalance, getGasPrice, waitForTx });
 }

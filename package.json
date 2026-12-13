@@ -1,7 +1,7 @@
 {
   "name": "@dusk/connect",
-  "version": "0.4.1",
-  "description": "Dusk Connect: lightweight SDK + optional connect UI for integrating the Dusk Wallet injected provider into dApps.",
+  "version": "0.5.0",
+  "description": "Dusk Connect: multi-transport Dusk Wallet SDK, hardened web-wallet popup protocol, Rusk node/contract helpers, and optional connect UI.",
   "author": "Dusk Network",
   "license": "MIT",
   "type": "module",
@@ -28,25 +28,13 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
-    "./testing": {
-      "types": "./dist/testing.d.ts",
-      "import": "./dist/testing.js"
+    "./popup": {
+      "types": "./dist/popup/index.d.ts",
+      "import": "./dist/popup/index.js"
     },
     "./ui": {
       "types": "./dist/ui.d.ts",
       "import": "./dist/ui.js"
-    },
-    "./typed-data": {
-      "types": "./dist/typed-data/index.d.ts",
-      "import": "./dist/typed-data/index.js"
-    },
-    "./bls": {
-      "types": "./dist/bls/index.d.ts",
-      "import": "./dist/bls/index.js"
-    },
-    "./popup": {
-      "types": "./dist/popup/index.d.ts",
-      "import": "./dist/popup/index.js"
     }
   },
   "files": [
@@ -68,9 +56,6 @@
   },
   "allowScripts": {
     "fsevents": false
-  },
-  "dependencies": {
-    "@dusk/typed-data": "npm:@jsr/dusk__typed-data@0.1.0-rc.0"
   },
   "scripts": {
     "clean": "rm -rf dist",

@@ -1,61 +1,138 @@
-// Compile against public exports after building; this file is never executed.
+// Compile against public declarations after building; never executed.
 import {
   createDuskWallet,
   createDuskApp,
+  createDuskContract,
+  createDuskNodeClient,
   createWebPopupProvider,
   createWebPopupProviderDetail,
   isWebPopupProvider,
-  DuskWalletDisconnectedError,
-  DuskWalletOutcomeUnknownError,
-  DuskWalletRequestTimeoutError,
+  DuskError,
+  isDuskError,
+  toDuskError,
   type DuskProviderCapabilities,
+  type DuskProviderTransport,
+  type DuskSession,
+  type DuskSubmissionState,
+  type DuskWebPopupProviderDetail,
+  type ExpectedContext,
+  type PopupBlockedContext,
+  type SignAuthResult,
+  type SignMessageResult,
+  type SignTypedDataResult,
+  type TxReceipt,
 } from "@dusk/connect";
 import { parsePopupEnvelope, encodePopupEnvelope } from "@dusk/connect/popup";
+import { defineDuskConnectButton, createDuskConnectKit } from "@dusk/connect/ui";
 
-createDuskApp({ pinnedNodeUrl: "https://node.example", wallet: { providerReadTimeoutMs: 20_000 } });
-const timeout: Error = new DuskWalletRequestTimeoutError("dusk_profiles", 20_000);
-// @ts-expect-error A pinned node URL must be a string.
-createDuskApp({ pinnedNodeUrl: 42 });
-// @ts-expect-error The read deadline is a number, not a duration string.
+const app = createDuskApp({
+  nodeUrl: "https://testnet.nodes.dusk.network",
+  wallet: { providerReadTimeoutMs: 20_000 },
+});
+// @ts-expect-error nodeUrl must be a string.
+createDuskApp({ nodeUrl: 42 });
+// @ts-expect-error providerReadTimeoutMs must be a number.
 createDuskWallet({ providerReadTimeoutMs: "20s" });
 
-declare const wallet: ReturnType<typeof createDuskWallet>;
-const initializing: boolean = wallet.initializing;
-// @ts-expect-error Initialization status is read-only.
-wallet.initializing = false;
-const { features } = await wallet.getCapabilities();
-const supportsTypedDataV1: boolean | undefined =
-  features.signTypedData && features.signTypedDataVersions?.includes(1);
-const versions: number[] | undefined = features.signTypedDataVersions;
-
-// Older providers need not advertise either new capability.
-const legacy: DuskProviderCapabilities["features"] = {
-  shieldedRead: false,
-  shieldedRecipients: true,
-  signMessage: true,
-  signAuth: true,
-  contractCallPrivacy: true,
+const onPopupBlocked = (ctx: PopupBlockedContext): void => {
+  const opened: boolean = ctx.retry();
+  if (!opened) ctx.cancel();
 };
-const advertised: DuskProviderCapabilities["features"] = {
-  ...legacy,
-  signTypedData: true,
-  signTypedDataVersions: [1, 2],
-};
-advertised.signTypedData = false;
-advertised.signTypedDataVersions = [];
+const webPopup = createWebPopupProvider({
+  connectUrl: "https://wallet.dusk.network/connect.html",
+  onPopupBlocked,
+});
+const webDetail: DuskWebPopupProviderDetail = createWebPopupProviderDetail({
+  connectUrl: "https://wallet.dusk.network/connect.html",
+});
+webDetail.provider.closePreparedPopup();
+const transport: DuskProviderTransport = webDetail.info.transport;
+const wallet = createDuskWallet({
+  providers: [webDetail],
+  nodeUrl: "https://testnet.nodes.dusk.network",
+});
+const prepared: boolean = wallet.prepareProviderGesture(webDetail.info.uuid, { keepOpenForFlow: true });
+wallet.closePreparedPopup(webDetail.info.uuid);
+if (isWebPopupProvider(webPopup)) {
+  webPopup.prepareFromGesture({ keepOpenForFlow: true });
+  // @ts-expect-error expected is pinned on requests, not on prepareFromGesture.
+  webPopup.prepareFromGesture({ expected: { chainId: "dusk:1" } });
+}
 
-// @ts-expect-error Signing support is a boolean, not a string.
-advertised.signTypedData = "true";
-// @ts-expect-error Supported versions are an array, not a scalar.
-advertised.signTypedDataVersions = 1;
-// @ts-expect-error Protocol versions are numbers, not strings.
-advertised.signTypedDataVersions = ["1"];
+const session: DuskSession = wallet.state.session;
+if (session.status === "connected") {
+  const acct: string = session.profile.account;
+  void acct;
+}
 
-const webPopup = createWebPopupProvider({ connectUrl: "https://wallet.dusk.network/connect.html" });
-createDuskWallet({ fallbackProvider: createWebPopupProviderDetail({ connectUrl: "https://wallet.dusk.network/connect.html" }) });
-if (isWebPopupProvider(webPopup)) webPopup.prepareFromGesture({ keepOpenForFlow: true, expected: { chainId: "dusk:1" } });
-const unknownErr: DuskWalletDisconnectedError = new DuskWalletOutcomeUnknownError();
+const expected: ExpectedContext = { chainId: "dusk:2", account: "acct0" };
+const err = new DuskError("outcome_unknown", "Uncertain", { submission: "unknown" });
+const submission: DuskSubmissionState | undefined = err.submission;
+const isUnknown: boolean = isDuskError(err, "outcome_unknown");
+const isCancelledBlocked: boolean = isDuskError(err, "popup_blocked_cancelled");
+const normalized = toDuskError(err);
+
+const node = createDuskNodeClient({ baseUrl: "https://testnet.nodes.dusk.network" });
+const receiptPromise: Promise<TxReceipt> = node.waitForTx("00".repeat(32));
+const contract = createDuskContract({
+  contractId: "0x" + "ab".repeat(32),
+  driverUrl: "https://example.com/driver.wasm",
+  node,
+  wallet,
+});
+// @ts-expect-error defaultWrite does not accept autoConnect.
+createDuskContract({ contractId: "0x" + "ab".repeat(32), driverUrl: "https://example.com/d.wasm", defaultWrite: { autoConnect: true } });
+// @ts-expect-error contract_call does not accept memo.
+void wallet.sendTransaction({ kind: "contract_call", privacy: "public", contractId: "0x" + "ab".repeat(32), fnName: "x", memo: "nope" });
+const caps: DuskProviderCapabilities = await wallet.getCapabilities();
+const kit = createDuskConnectKit({ wallet: { providers: [webDetail] } });
+const defined: boolean = defineDuskConnectButton();
 const parsed = parsePopupEnvelope(
-  encodePopupEnvelope({ protocol: "dusk.connect.popup", v: 1, type: "READY", boot: "0123456789abcdef0123456789abcdef" })
+  encodePopupEnvelope({
+    protocol: "dusk.connect.popup",
+    v: 1,
+    type: "READY",
+    boot: "0123456789abcdef0123456789abcdef",
+  })
 );
-void [unknownErr, parsed.ok ? parsed.msg.type : ""];
+const lazyWallet = createDuskWallet({ autoDiscover: false });
+const msgSig: SignMessageResult = await wallet.signMessage({ message: "hi" });
+const typedSig: SignTypedDataResult = await wallet.signTypedData({
+  domain: {},
+  types: {},
+  primaryType: "Mail",
+  message: {},
+});
+const authSig: SignAuthResult = await wallet.signAuth({ nonce: "n1" });
+const signedFields = [
+  msgSig.payload,
+  msgSig.messageHash,
+  msgSig.messageLen,
+  typedSig.digestHex,
+  typedSig.origin,
+  typedSig.chainId,
+  typedSig.primaryType,
+  authSig.payload,
+  authSig.nonce,
+  authSig.issuedAt,
+  authSig.expiresAt,
+  authSig.message,
+];
+void [
+  lazyWallet,
+  signedFields,
+  app,
+  transport,
+  prepared,
+  expected,
+  submission,
+  isUnknown,
+  isCancelledBlocked,
+  normalized,
+  receiptPromise,
+  contract,
+  caps,
+  kit,
+  defined,
+  parsed,
+];

@@ -1,5 +1,5 @@
 import { defineDuskConnectButton } from "../../dist/ui.js";
-import { asDrc20, createDuskApp, DRC20_METHOD_SIGS, drcPrincipal, DUSK_CHAIN_PRESETS } from "../../dist/index.js";
+import { createDuskApp } from "../../dist/index.js";
 
 defineDuskConnectButton();
 
@@ -26,6 +26,13 @@ function normalizeContractIdInput(s) {
   throw new Error("Invalid contractId (expected 32-byte hex)");
 }
 
+function parseDrcPrincipal(s) {
+  const raw = String(s ?? "").trim();
+  if (!raw) throw new Error("Missing account");
+  if (/^0x[0-9a-f]{64}$/i.test(raw)) return { Contract: raw.toLowerCase() };
+  return { Account: raw };
+}
+
 function parseU64(s, { name = "value" } = {}) {
   const raw = String(s ?? "").trim();
   if (!raw) throw new Error(`Missing ${name}`);
@@ -45,18 +52,14 @@ function parseU64(s, { name = "value" } = {}) {
 
 const qs = new URLSearchParams(window.location.search);
 const DEFAULT_NODE_URL = String(qs.get("nodeUrl") || "https://testnet.nodes.dusk.network");
-const DEFAULT_CHAIN_ID = DUSK_CHAIN_PRESETS.testnet;
+const DEFAULT_CHAIN_ID = "dusk:2";
 
 // Cache-busting helps during local dev when browsers cache WASM aggressively.
 const DRIVER_URL = "./data_driver.wasm?v=" + Date.now();
 
 const dusk = createDuskApp({
   nodeUrl: DEFAULT_NODE_URL,
-  chain: { chainId: DEFAULT_CHAIN_ID },
-  autoConnect: true,
 });
-
-await dusk.ready();
 
 const wallet = dusk.wallet;
 
@@ -69,10 +72,13 @@ if (connectBtn) connectBtn.wallet = wallet;
 
 function renderStatus() {
   const st = wallet.state;
-  setText("status", st.installed ? (st.authorized ? "Connected" : "Installed") : "Not installed");
-  setText("account", st.selectedProfile?.account || "—");
-  setText("chainId", st.chainId || "—");
-  setText("nodeUrl", st.node?.nodeUrl || DEFAULT_NODE_URL);
+  const installed = st.providers.length > 0;
+  const connected = st.session.status === "connected";
+  const net = st.session.status !== "disconnected" ? st.session.network : null;
+  setText("status", installed ? (connected ? "Connected" : "Installed") : "Not installed");
+  setText("account", connected ? st.session.profile.account : "—");
+  setText("chainId", net?.chainId || "—");
+  setText("nodeUrl", net?.nodeUrl || DEFAULT_NODE_URL);
 }
 
 wallet.subscribe(() => renderStatus());
@@ -94,14 +100,13 @@ async function loadToken() {
   const cid = normalizeContractIdInput($("contractId")?.value);
   tokenContractId = cid;
 
-  const base = dusk.contract({
+  token = dusk.contract({
     contractId: cid,
     driverUrl: DRIVER_URL,
-    name: "DRC20",
-    methodSigs: DRC20_METHOD_SIGS,
+    chain: { chainId: DEFAULT_CHAIN_ID },
+    defaultWrite: { autoConnect: true },
   });
 
-  token = asDrc20(base);
   log(`Loaded contract: ${cid}`);
 }
 
@@ -135,9 +140,9 @@ $("btnMeta")?.addEventListener("click", async () => {
     await loadToken();
     const t = requireToken();
     const [name, symbol, decimals] = await Promise.all([
-      t.read.name(),
-      t.read.symbol(),
-      t.read.decimals(),
+      t.read("name"),
+      t.read("symbol"),
+      t.read("decimals"),
     ]);
     log(`metadata: name=${name} symbol=${symbol} decimals=${decimals}`);
   } catch (e) {
@@ -149,17 +154,17 @@ $("btnTransfer")?.addEventListener("click", async () => {
   try {
     await loadToken();
     const t = requireToken();
-    const to = drcPrincipal($("to")?.value);
+    const to = parseDrcPrincipal($("to")?.value);
     const amount = parseU64($("amount")?.value, { name: "amount" });
 
-    const tx = await t.write.transfer({ to, amount });
+    const tx = await t.write("transfer", { to, amount });
     log(`transfer submitted: ${tx.hash}`);
 
     // Best-effort wait helper (doesn't throw on timeout).
     const receipt = await tx.wait({ timeoutMs: 90_000 }).catch(() => null);
     if (receipt) {
-      log(`transfer receipt: status=${receipt.status} ok=${receipt.ok}`);
-      if (receipt.error) log(`transfer error: ${receipt.error}`);
+      log(`transfer receipt: status=${receipt.status}`);
+      if (receipt.status === "failed") log(`transfer error: ${receipt.error}`);
     }
   } catch (e) {
     log(`Error: ${e?.message ?? String(e)}`);
@@ -170,10 +175,10 @@ $("btnApprove")?.addEventListener("click", async () => {
   try {
     await loadToken();
     const t = requireToken();
-    const spender = drcPrincipal($("spender")?.value);
+    const spender = parseDrcPrincipal($("spender")?.value);
     const amount = parseU64($("approveAmount")?.value, { name: "allowance" });
 
-    const tx = await t.write.approve({ spender, amount });
+    const tx = await t.write("approve", { spender, amount });
     log(`approve submitted: ${tx.hash}`);
   } catch (e) {
     log(`Error: ${e?.message ?? String(e)}`);
@@ -184,8 +189,8 @@ $("btnApproveMax")?.addEventListener("click", async () => {
   try {
     await loadToken();
     const t = requireToken();
-    const spender = drcPrincipal($("spender")?.value);
-    const tx = await t.write.approve({ spender, amount: "18446744073709551615" });
+    const spender = parseDrcPrincipal($("spender")?.value);
+    const tx = await t.write("approve", { spender, amount: "18446744073709551615" });
     log(`approve MAX submitted: ${tx.hash}`);
   } catch (e) {
     log(`Error: ${e?.message ?? String(e)}`);
