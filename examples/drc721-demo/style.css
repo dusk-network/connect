@@ -1,7 +1,0 @@
-@import "../token-demo.css";
-
-.divider {
-  height: 1px;
-  background: var(--border);
-  margin: 14px 0;
-}

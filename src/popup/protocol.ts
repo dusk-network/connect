@@ -304,7 +304,9 @@ export function parsePopupEnvelope(raw: unknown): ParsePopupEnvelopeResult {
 
   if (clean.type === "REQ") {
     if (typeof clean.method !== "string" || !POPUP_INTERACTIVE_METHODS.has(clean.method)) {
-      return fail(`Disallowed or unknown REQ.method: ${String(clean.method ?? "")}`);
+      // Sanitized objects have no prototype, so String(clean.method) would throw on them.
+      const shown = typeof clean.method === "string" ? clean.method : typeof clean.method;
+      return fail(`Disallowed or unknown REQ.method: ${shown}`);
     }
     if (clean.expected !== undefined) {
       if (!isPlainRecord(clean.expected)) return fail("Invalid REQ.expected");

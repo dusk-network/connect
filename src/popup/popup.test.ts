@@ -93,6 +93,42 @@ describe("popup protocol security & lifecycle", () => {
     ).toBe(false);
   });
 
+  it("returns { ok: false } instead of throwing when an envelope field has the wrong JSON type", () => {
+    const base = { protocol: POPUP_PROTOCOL_ID, v: POPUP_PROTOCOL_VERSION, boot: BOOT };
+    const req = { ...base, type: "REQ", sessionId: BOOT, requestId: "req-1", method: "dusk_signAuth" };
+    const res = { ...base, type: "RES", sessionId: BOOT, requestId: "req-1", ok: false };
+    expect(parsePopupEnvelope(JSON.stringify(req)).ok).toBe(true);
+
+    // Objects are rebuilt without a prototype, so String(value) on any of these would throw.
+    for (const bad of [{}, { toString: null }, [{}], null, 7]) {
+      for (const envelope of [
+        { ...base, type: bad },
+        { ...base, type: "READY", boot: bad },
+        { ...req, sessionId: bad },
+        { ...req, requestId: bad },
+        { ...req, method: bad },
+        { ...req, expected: { chainId: bad } },
+        { ...base, type: "PING", sessionId: BOOT, requestId: "req-1", nonce: bad },
+        { ...base, type: "CLOSE", sessionId: BOOT, reason: bad },
+        { ...res, ok: bad },
+        { ...res, error: { code: 4001, message: bad } },
+      ]) {
+        expect(parsePopupEnvelope(JSON.stringify(envelope))).toEqual({
+          ok: false,
+          reason: expect.any(String),
+        });
+      }
+    }
+    expect(parsePopupEnvelope(JSON.stringify({ ...req, method: {} }))).toEqual({
+      ok: false,
+      reason: "Disallowed or unknown REQ.method: object",
+    });
+    expect(parsePopupEnvelope(JSON.stringify({ ...req, method: "eth_sign" }))).toEqual({
+      ok: false,
+      reason: "Disallowed or unknown REQ.method: eth_sign",
+    });
+  });
+
   it("registers ZERO window message listeners at creation (StrictMode safe) and detaches on teardown", async () => {
     const popup = makeFakePopupWindow();
     const { host, messageListeners, deliver } = makeFakeHostWindow(() => popup.win);
