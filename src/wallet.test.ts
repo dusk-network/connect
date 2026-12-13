@@ -1505,10 +1505,16 @@ describe("DuskWallet Parnas 0.5.0 session, multi-transport, and bug regressions"
         {
           code: 4100,
           message: "Unauthorized",
-          data: { detail: "wrapper" },
+          data: { detail: "wrapper", hash: "ee".repeat(32) },
           cause: { code: -32603, data: { sent: "unknown", hash: HASH } },
         },
         new DuskError("unauthorized", "Unauthorized", { code: 4100, submission: "unknown" }),
+        Object.assign(new Error("Cross-package unauthorized"), {
+          name: "DuskError",
+          reason: "unauthorized",
+          code: 4100,
+          submission: "unknown",
+        }),
         {
           code: 4900,
           data: { reason: "outcome_unknown", sent: "unknown", hash: HASH },
@@ -1553,7 +1559,8 @@ describe("DuskWallet Parnas 0.5.0 session, multi-transport, and bug regressions"
       wMeta.destroy();
     }
 
-    // request("dusk_sendTransaction", { ..., expected }) honors and strips params.expected
+    // request("dusk_sendTransaction", { ..., expected }) honors and strips params.expected,
+    // rejects conflicting params.expected vs 3rd-arg expected, and classifies invalid expected as not_sent!
     const extReqExp = createMockProvider({
       uuid: "ext-req-exp",
       initialAuthorized: true,
@@ -1572,6 +1579,41 @@ describe("DuskWallet Parnas 0.5.0 session, multi-transport, and bug regressions"
         expected: { chainId: "dusk:1" },
       })
     ).rejects.toSatisfy((e: unknown) => isDuskError(e, "context_changed") && e.submission === "not_sent");
+    await expect(
+      wReqExp.request(
+        "dusk_sendTransaction",
+        {
+          kind: "transfer",
+          privacy: "public",
+          to: ACCT_1,
+          amount: "1",
+          expected: { account: ACCT_1 },
+        },
+        { account: ACCT_0 }
+      )
+    ).rejects.toSatisfy((e: unknown) => isDuskError(e, "invalid_params") && e.submission === "not_sent");
+    await expect(
+      wReqExp.request(
+        "dusk_sendTransaction",
+        {
+          kind: "transfer",
+          privacy: "public",
+          to: ACCT_1,
+          amount: "1",
+          expected: { chainId: "dusk:1" },
+        },
+        { chainId: "dusk:2" }
+      )
+    ).rejects.toSatisfy((e: unknown) => isDuskError(e, "invalid_params") && e.submission === "not_sent");
+    await expect(
+      wReqExp.request("dusk_sendTransaction", {
+        kind: "transfer",
+        privacy: "public",
+        to: ACCT_1,
+        amount: "1",
+        expected: { chainId: "invalid-chain" },
+      })
+    ).rejects.toSatisfy((e: unknown) => isDuskError(e, "invalid_params") && e.submission === "not_sent");
     expect(extReqExp.calls).toHaveLength(0);
     await wReqExp.request("dusk_sendTransaction", {
       kind: "transfer",

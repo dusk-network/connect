@@ -119,9 +119,35 @@ function inferReason(code: number | undefined, data: unknown, fallback: DuskErro
   }
 }
 
+/** Safe default guidance whenever transaction broadcast status is uncertain. */
+export const DEFAULT_OUTCOME_UNKNOWN_MESSAGE =
+  "Could not confirm whether this transaction was sent. Check your wallet activity before trying again.";
+
+function isSafeUncertainMessage(
+  code: number | undefined,
+  message: unknown,
+  isDirectOutcomeUnknownDuskError: boolean
+): message is string {
+  if (typeof message !== "string" || !message.trim()) return false;
+  if (code === ERROR_CODES.DISCONNECTED) return true;
+  return code === undefined && isDirectOutcomeUnknownDuskError;
+}
+
 /** Construct a {@link DuskError} from an RPC code, message, and optional wire data. */
 export function rpcError(code: number, message: string, data?: unknown): DuskError {
-  return new DuskError(inferReason(code, data, "internal"), message, {
+  const reason = inferReason(code, data, "internal");
+  if (reason === "outcome_unknown") {
+    const safeMessage = isSafeUncertainMessage(code, message, false)
+      ? message
+      : DEFAULT_OUTCOME_UNKNOWN_MESSAGE;
+    const plainData = asPlainData(data);
+    return new DuskError("outcome_unknown", safeMessage, {
+      code: ERROR_CODES.DISCONNECTED,
+      submission: "unknown",
+      data: { ...(plainData ?? {}), reason: "outcome_unknown", sent: "unknown" },
+    });
+  }
+  return new DuskError(reason, message, {
     code,
     ...(data !== undefined ? { data } : {}),
   });
@@ -145,7 +171,8 @@ export function inspectOutcomeUncertainty(err: unknown): {
   let cur: unknown = err;
   let uncertain = false;
   let uncertainError: DuskError | undefined;
-  let hash: string | undefined;
+  let uncertainHash: string | undefined;
+  let fallbackHash: string | undefined;
   let uncertainData: Record<string, unknown> | undefined;
   let uncertainMessage: string | undefined;
 
@@ -154,7 +181,7 @@ export function inspectOutcomeUncertainty(err: unknown): {
     if (cur instanceof DuskError) {
       const data = asPlainData(cur.data);
       const hopHash = typeof data?.hash === "string" && data.hash.trim() ? data.hash.trim() : undefined;
-      if (!hash && hopHash) hash = hopHash;
+      if (!fallbackHash && hopHash) fallbackHash = hopHash;
       if (
         cur.submission === "unknown" ||
         cur.reason === "outcome_unknown" ||
@@ -162,11 +189,18 @@ export function inspectOutcomeUncertainty(err: unknown): {
         data?.sent === "unknown"
       ) {
         uncertain = true;
-        if (!uncertainError && cur.reason === "outcome_unknown" && cur.submission === "unknown") {
+        if (!uncertainHash && hopHash) uncertainHash = hopHash;
+        const safeMsg = isSafeUncertainMessage(cur.code, cur.message, cur.reason === "outcome_unknown");
+        if (
+          !uncertainError &&
+          cur.reason === "outcome_unknown" &&
+          cur.submission === "unknown" &&
+          safeMsg
+        ) {
           uncertainError = cur;
         }
         if (!uncertainData && data) uncertainData = data;
-        if (!uncertainMessage && cur.reason === "outcome_unknown" && cur.message.trim()) {
+        if (!uncertainMessage && safeMsg) {
           uncertainMessage = cur.message;
         }
       }
@@ -177,17 +211,21 @@ export function inspectOutcomeUncertainty(err: unknown): {
       const rec = cur as Record<string, unknown>;
       const data = asPlainData(rec.data);
       const hopHash = typeof data?.hash === "string" && data.hash.trim() ? data.hash.trim() : undefined;
-      if (!hash && hopHash) hash = hopHash;
-      if (data?.reason === "outcome_unknown" || data?.sent === "unknown") {
+      if (!fallbackHash && hopHash) fallbackHash = hopHash;
+      const recCode = typeof rec.code === "number" && Number.isFinite(rec.code) ? rec.code : undefined;
+      // Recognize cross-package/structural DuskError uncertainty as well as wire data markers.
+      if (
+        rec.submission === "unknown" ||
+        rec.reason === "outcome_unknown" ||
+        data?.reason === "outcome_unknown" ||
+        data?.sent === "unknown"
+      ) {
         uncertain = true;
-        if (!uncertainData) uncertainData = data;
+        if (!uncertainHash && hopHash) uncertainHash = hopHash;
+        if (!uncertainData && data) uncertainData = data;
         if (
           !uncertainMessage &&
-          typeof rec.message === "string" &&
-          rec.message.trim() &&
-          (data?.reason === "outcome_unknown" ||
-            rec.code === undefined ||
-            rec.code === ERROR_CODES.DISCONNECTED)
+          isSafeUncertainMessage(recCode, rec.message, rec.name === "DuskError" && rec.reason === "outcome_unknown")
         ) {
           uncertainMessage = rec.message;
         }
@@ -198,6 +236,7 @@ export function inspectOutcomeUncertainty(err: unknown): {
     }
   }
 
+  const hash = uncertainHash ?? fallbackHash;
   return {
     uncertain,
     ...(uncertainError ? { error: uncertainError } : {}),
@@ -231,8 +270,7 @@ export function toDuskError(err: unknown, fallbackReason: DuskErrorReason = "int
     };
     return new DuskError(
       "outcome_unknown",
-      uncertainty.message ??
-        "Could not confirm whether this transaction was sent. Check your wallet activity before trying again.",
+      uncertainty.message ?? DEFAULT_OUTCOME_UNKNOWN_MESSAGE,
       {
         code: ERROR_CODES.DISCONNECTED,
         data: mergedData,

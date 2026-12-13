@@ -714,5 +714,70 @@ describe("popup protocol security & lifecycle", () => {
       expect(activePopup.raw.close).toHaveBeenCalledTimes(1);
       pFlow.destroy();
     }
+
+    // 4. Popup RES with 4001/4100 + data.sent:"unknown" sanitizes misleading wording, preserves hash, and leaves popup open!
+    const TX_HASH = "dd".repeat(32);
+    for (const [code, message] of [
+      [4001, "User rejected the request"],
+      [4100, "Not authorized"],
+    ] as const) {
+      const popup = makeFakePopupWindow();
+      const { host, deliver } = makeFakeHostWindow(() => popup.win);
+      const prov = createWebPopupProvider({ connectUrl: CONNECT_URL, windowRef: host });
+      const reqP = prov.request({ method: "dusk_sendTransaction", params: validTransfer });
+      deliver(
+        WALLET_ORIGIN,
+        popup.win,
+        encodePopupEnvelope({ protocol: POPUP_PROTOCOL_ID, v: POPUP_PROTOCOL_VERSION, type: "READY", boot: BOOT })
+      );
+      await new Promise((r) => setTimeout(r, 0));
+      const req = parsePopupEnvelope(popup.posted[0]?.data);
+      if (!req.ok || req.msg.type !== "REQ") throw new Error("expected REQ");
+      deliver(
+        WALLET_ORIGIN,
+        popup.win,
+        encodePopupEnvelope({
+          protocol: POPUP_PROTOCOL_ID,
+          v: POPUP_PROTOCOL_VERSION,
+          type: "RES",
+          boot: BOOT,
+          sessionId: req.msg.sessionId,
+          requestId: req.msg.requestId,
+          ok: false,
+          error: { code, message, data: { sent: "unknown", hash: TX_HASH } },
+        })
+      );
+      await expect(reqP).rejects.toSatisfy(
+        (e: unknown) =>
+          isDuskError(e, "outcome_unknown") &&
+          e.submission === "unknown" &&
+          e.code === 4900 &&
+          (e.data as { hash?: string })?.hash === TX_HASH &&
+          !/rejected|not authorized/i.test(e.message)
+      );
+      // Guidance window stays open on uncertain RES!
+      expect(popup.raw.close).not.toHaveBeenCalled();
+      prov.destroy();
+    }
+
+    // 5. Destroy scheduled right after retry() resolves still closes the opened popup window via post-await guard
+    {
+      const retryPopup = makeFakePopupWindow();
+      let openCount = 0;
+      const { host } = makeFakeHostWindow(() => (++openCount === 1 ? null : retryPopup.win));
+      let prov!: ReturnType<typeof createWebPopupProvider>;
+      prov = createWebPopupProvider({
+        connectUrl: CONNECT_URL,
+        windowRef: host,
+        onPopupBlocked: (ctx) => {
+          queueMicrotask(() => {
+            expect(ctx.retry()).toBe(true);
+            queueMicrotask(() => prov.destroy());
+          });
+        },
+      });
+      await expect(prov.request({ method: "dusk_requestProfiles" })).rejects.toThrow();
+      expect(retryPopup.raw.close).toHaveBeenCalled();
+    }
   });
 });

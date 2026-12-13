@@ -4,7 +4,7 @@ import {
   type DuskDataDriver,
   type DuskDriverCache,
 } from "./driver.js";
-import { DuskError, ERROR_CODES } from "./errors.js";
+import { DuskError, ERROR_CODES, toDuskError } from "./errors.js";
 import { createDuskNodeClient, type ContractCallOptions, type DuskNodeClient } from "./node.js";
 import type {
   ByteLike,
@@ -160,109 +160,122 @@ export function createDuskContract(opts: CreateDuskContractOptions): DuskContrac
     writeOpts: ContractWriteOptions = {}
   ): Promise<TxHandle> => {
     const wallet = opts.wallet;
-    if (!wallet) {
-      throw new DuskError("unsupported", "Cannot write contract without a configured `wallet`", {
-        submission: "not_sent",
-      });
-    }
+    let activeNetwork: DuskNetwork | null = null;
+    let txParams: SendTransactionParams;
+    try {
+      if (!wallet) {
+        throw new DuskError("unsupported", "Cannot write contract without a configured `wallet`", {
+          submission: "not_sent",
+        });
+      }
 
-    if (wallet.state.session.status !== "connected") {
-      if (writeOpts.autoConnect) {
-        await wallet.connect();
-      } else {
+      if (wallet.state.session.status !== "connected") {
+        if (writeOpts.autoConnect) {
+          await wallet.connect();
+        } else {
+          throw new DuskError("unauthorized", "Wallet must be connected before writing to a contract", {
+            code: ERROR_CODES.UNAUTHORIZED,
+            submission: "not_sent",
+          });
+        }
+      }
+
+      if (wallet.state.session.status !== "connected") {
         throw new DuskError("unauthorized", "Wallet must be connected before writing to a contract", {
           code: ERROR_CODES.UNAUTHORIZED,
           submission: "not_sent",
         });
       }
-    }
 
-    if (wallet.state.session.status !== "connected") {
-      throw new DuskError("unauthorized", "Wallet must be connected before writing to a contract", {
-        code: ERROR_CODES.UNAUTHORIZED,
-        submission: "not_sent",
+      const startProvider = wallet.provider;
+      const startProviderUuid = wallet.state.selectedProvider?.uuid ?? null;
+      const startAccount = wallet.state.session.profile.account;
+
+      const targetChain = writeOpts.chain ?? opts.chain;
+      activeNetwork = wallet.state.session.network;
+      if (targetChain) {
+        activeNetwork = await wallet.ensureChain(targetChain);
+        if (
+          wallet.provider !== startProvider ||
+          (wallet.state.selectedProvider?.uuid ?? null) !== startProviderUuid
+        ) {
+          throw new DuskError("provider_changed", "Wallet provider changed while switching network", {
+            submission: "not_sent",
+          });
+        }
+        if (wallet.state.session.status !== "connected") {
+          throw new DuskError("session_changed", "Wallet disconnected or locked while switching network", {
+            code: ERROR_CODES.DISCONNECTED,
+            data: { reason: "session_changed" },
+            submission: "not_sent",
+          });
+        }
+        if (wallet.state.session.profile.account !== startAccount) {
+          throw new DuskError("context_changed", "Connected wallet account changed while switching network", {
+            code: ERROR_CODES.DISCONNECTED,
+            data: { reason: "context_changed" },
+            submission: "not_sent",
+          });
+        }
+      }
+
+      const explicitExpected = normalizeExpectedContext(writeOpts.expected);
+      const pinnedExpected: ExpectedContext = Object.freeze({
+        ...(activeNetwork ? { chainId: activeNetwork.chainId } : {}),
+        account: startAccount,
+        ...(explicitExpected ?? {}),
       });
-    }
 
-    const startProvider = wallet.provider;
-    const startProviderUuid = wallet.state.selectedProvider?.uuid ?? null;
-    const startAccount = wallet.state.session.profile.account;
+      txParams = await prepare(fnName, args, {
+        ...writeOpts,
+        expected: pinnedExpected,
+      });
 
-    const targetChain = writeOpts.chain ?? opts.chain;
-    let activeNetwork: DuskNetwork | null = wallet.state.session.network;
-    if (targetChain) {
-      activeNetwork = await wallet.ensureChain(targetChain);
+      // Re-verify provider & session continuity immediately before dispatching to the wallet.
+      // Once sendTransaction() is dispatched, completed hashes are always returned even if
+      // selection changes while awaiting approval.
       if (
         wallet.provider !== startProvider ||
         (wallet.state.selectedProvider?.uuid ?? null) !== startProviderUuid
       ) {
-        throw new DuskError("provider_changed", "Wallet provider changed while switching network", {
+        throw new DuskError("provider_changed", "Wallet provider changed while preparing transaction", {
           submission: "not_sent",
         });
       }
       if (wallet.state.session.status !== "connected") {
-        throw new DuskError("session_changed", "Wallet disconnected or locked while switching network", {
+        throw new DuskError("session_changed", "Wallet disconnected or locked while preparing transaction", {
           code: ERROR_CODES.DISCONNECTED,
           data: { reason: "session_changed" },
           submission: "not_sent",
         });
       }
       if (wallet.state.session.profile.account !== startAccount) {
-        throw new DuskError("context_changed", "Connected wallet account changed while switching network", {
+        throw new DuskError("context_changed", "Connected wallet account changed while preparing transaction", {
           code: ERROR_CODES.DISCONNECTED,
           data: { reason: "context_changed" },
           submission: "not_sent",
         });
       }
-    }
-
-    const explicitExpected = normalizeExpectedContext(writeOpts.expected);
-    const pinnedExpected: ExpectedContext = Object.freeze({
-      ...(activeNetwork ? { chainId: activeNetwork.chainId } : {}),
-      account: startAccount,
-      ...(explicitExpected ?? {}),
-    });
-
-    const txParams = await prepare(fnName, args, {
-      ...writeOpts,
-      expected: pinnedExpected,
-    });
-
-    // Re-verify provider & session continuity immediately before dispatching to the wallet.
-    // Once sendTransaction() is dispatched, completed hashes are always returned even if
-    // selection changes while awaiting approval.
-    if (
-      wallet.provider !== startProvider ||
-      (wallet.state.selectedProvider?.uuid ?? null) !== startProviderUuid
-    ) {
-      throw new DuskError("provider_changed", "Wallet provider changed while preparing transaction", {
+      const currentChainId = wallet.state.session.network?.chainId ?? null;
+      if (activeNetwork && currentChainId !== activeNetwork.chainId) {
+        throw new DuskError(
+          "context_changed",
+          `Wallet is on ${currentChainId ?? "an unknown network"}, expected ${activeNetwork.chainId}`,
+          { code: ERROR_CODES.DISCONNECTED, data: { reason: "context_changed" }, submission: "not_sent" }
+        );
+      }
+    } catch (err) {
+      const dErr = toDuskError(err);
+      if (dErr.submission) throw dErr;
+      throw new DuskError(dErr.reason, dErr.message, {
+        ...(dErr.code !== undefined ? { code: dErr.code } : {}),
+        ...(dErr.data !== undefined ? { data: dErr.data } : {}),
         submission: "not_sent",
+        cause: dErr,
       });
     }
-    if (wallet.state.session.status !== "connected") {
-      throw new DuskError("session_changed", "Wallet disconnected or locked while preparing transaction", {
-        code: ERROR_CODES.DISCONNECTED,
-        data: { reason: "session_changed" },
-        submission: "not_sent",
-      });
-    }
-    if (wallet.state.session.profile.account !== startAccount) {
-      throw new DuskError("context_changed", "Connected wallet account changed while preparing transaction", {
-        code: ERROR_CODES.DISCONNECTED,
-        data: { reason: "context_changed" },
-        submission: "not_sent",
-      });
-    }
-    const currentChainId = wallet.state.session.network?.chainId ?? null;
-    if (activeNetwork && currentChainId !== activeNetwork.chainId) {
-      throw new DuskError(
-        "context_changed",
-        `Wallet is on ${currentChainId ?? "an unknown network"}, expected ${activeNetwork.chainId}`,
-        { code: ERROR_CODES.DISCONNECTED, data: { reason: "context_changed" }, submission: "not_sent" }
-      );
-    }
 
-    const sent = await wallet.sendTransaction(txParams);
+    const sent = await wallet!.sendTransaction(txParams);
 
     const waitNode =
       opts.node ??

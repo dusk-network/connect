@@ -425,8 +425,48 @@ describe("node, driver cache, and contract/app architecture", () => {
     const c2 = createDuskContract({ contractId: SAMPLE_CONTRACT_ID, driver: baseDriver, wallet: w2 });
     await expect(c2.write("ping", undefined, { autoConnect: true })).rejects.toMatchObject({
       reason: "unauthorized",
+      submission: "not_sent",
     });
     expect(unauth.calls.filter((c) => c.method === "dusk_sendTransaction")).toHaveLength(0);
+
+    // 4b. Rejected ensureChain, invalid expected, and driver encoding failures ALL carry submission: "not_sent"
+    const pSwitchReject = createMockProvider({
+      uuid: "prov-sw-rej",
+      initialAuthorized: true,
+      initialChainId: "dusk:2",
+      initialNode: net,
+      initialProfiles: [profileA],
+      handler: (req) => {
+        if (req.method === "dusk_switchNetwork") throw { code: 4001, message: "User rejected switch" };
+        if (req.method === "dusk_sendTransaction") return { hash: SAMPLE_TX_HASH };
+        return null;
+      },
+    });
+    const wPre = createDuskWallet({ provider: pSwitchReject.provider, autoRefresh: false, storageKey: null });
+    const cSwitchFail = createDuskContract({
+      contractId: SAMPLE_CONTRACT_ID,
+      driver: {
+        ...baseDriver,
+        encodeInputFn: () => {
+          throw new Error("bad driver encoding");
+        },
+      },
+      wallet: wPre,
+    });
+    await expect(cSwitchFail.write("ping", undefined, { chain: { chainId: "dusk:1" } })).rejects.toMatchObject({
+      reason: "user_rejected",
+      submission: "not_sent",
+    });
+    await expect(cSwitchFail.write("ping", undefined, { expected: { chainId: "invalid" } })).rejects.toMatchObject({
+      reason: "invalid_params",
+      submission: "not_sent",
+    });
+    await expect(cSwitchFail.write("ping")).rejects.toMatchObject({
+      reason: "internal",
+      submission: "not_sent",
+    });
+    expect(pSwitchReject.calls.filter((c) => c.method === "dusk_sendTransaction")).toHaveLength(0);
+    wPre.destroy();
 
     // 5. Post-dispatch H1 continuity still preserves completed hash if provider switches after dispatch!
     let finishSend!: (v: unknown) => void;

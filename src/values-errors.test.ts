@@ -128,6 +128,48 @@ describe("errors", () => {
     expect(normRej.submission).toBe("unknown");
     expect(normRej.message).not.toMatch(/rejected/i);
     expect((normRej.data as { hash?: string })?.hash).toBe(HASH);
+
+    // Cross-package/structural DuskError with submission:"unknown" preserves uncertainty without instanceof:
+    const crossPkg = Object.assign(new Error("Site not authorized"), {
+      name: "DuskError",
+      reason: "unauthorized",
+      code: 4100,
+      submission: "unknown",
+    });
+    const normCross = toDuskError(crossPkg);
+    expect(normCross.reason).toBe("outcome_unknown");
+    expect(normCross.submission).toBe("unknown");
+    expect(normCross.code).toBe(4900);
+    expect(normCross.message).not.toMatch(/not authorized/i);
+
+    // Outer 4100 with unrelated data.hash NEVER shadows the uncertainty-bearing hop's transaction hash:
+    for (const outerHash of ["not-a-tx-hash", "ee".repeat(32)]) {
+      const shadowed = {
+        code: 4100,
+        message: "Unauthorized",
+        data: { hash: outerHash },
+        cause: { code: -32603, message: "Lost after handoff", data: { sent: "unknown", hash: HASH } },
+      };
+      const normShadow = toDuskError(shadowed);
+      expect(normShadow.reason).toBe("outcome_unknown");
+      expect(normShadow.submission).toBe("unknown");
+      expect((normShadow.data as { hash?: string })?.hash).toBe(HASH);
+    }
+
+    // rpcError and plain objects with conflicting 4001/4100 or missing code NEVER leak rejection wording:
+    for (const raw of [
+      rpcError(4001, "User rejected the request", { sent: "unknown", hash: HASH }),
+      rpcError(4100, "Not authorized", { sent: "unknown", hash: HASH }),
+      { code: 4001, message: "User rejected", data: { reason: "outcome_unknown", sent: "unknown", hash: HASH } },
+      { message: "User rejected", data: { sent: "unknown", hash: HASH } },
+    ]) {
+      const norm = toDuskError(raw);
+      expect(norm.reason).toBe("outcome_unknown");
+      expect(norm.submission).toBe("unknown");
+      expect(norm.code).toBe(4900);
+      expect(norm.message).not.toMatch(/rejected|not authorized/i);
+      expect((norm.data as { hash?: string })?.hash).toBe(HASH);
+    }
   });
 
   it("toDuskError normalizes plain objects and preserves cause", () => {

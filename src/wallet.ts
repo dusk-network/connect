@@ -3,7 +3,13 @@ import {
   isDuskProvider,
   subscribeDuskProviders,
 } from "./discovery.js";
-import { DuskError, ERROR_CODES, inspectOutcomeUncertainty, toDuskError } from "./errors.js";
+import {
+  DEFAULT_OUTCOME_UNKNOWN_MESSAGE,
+  DuskError,
+  ERROR_CODES,
+  inspectOutcomeUncertainty,
+  toDuskError,
+} from "./errors.js";
 import { createDuskNodeClient } from "./node.js";
 import { isWebPopupProvider, type PrepareFromGestureOptions } from "./popup/provider.js";
 import {
@@ -1178,14 +1184,30 @@ export class DuskWallet {
     }
     if (cleanMethod === "dusk_sendTransaction") {
       let wireParams = params;
-      let mergedExpected = expected;
-      if (params && typeof params === "object" && !Array.isArray(params) && "expected" in params) {
-        const { expected: paramExpected, ...rest } = params as Record<string, unknown>;
-        wireParams = rest;
-        const normParam = normalizeExpectedContext(paramExpected as ExpectedContext | undefined);
+      let mergedExpected: ExpectedContext | undefined;
+      try {
         const normArg = normalizeExpectedContext(expected);
-        mergedExpected =
-          normParam || normArg ? Object.freeze({ ...(normParam ?? {}), ...(normArg ?? {}) }) : undefined;
+        if (params && typeof params === "object" && !Array.isArray(params) && "expected" in params) {
+          const { expected: paramExpected, ...rest } = params as Record<string, unknown>;
+          wireParams = rest;
+          const normParam = normalizeExpectedContext(paramExpected as ExpectedContext | undefined);
+          if (
+            (normParam?.chainId && normArg?.chainId && normParam.chainId !== normArg.chainId) ||
+            (normParam?.account && normArg?.account && normParam.account !== normArg.account)
+          ) {
+            throw new DuskError(
+              "invalid_params",
+              "Conflicting expected context in transaction params and request options",
+              { code: ERROR_CODES.INVALID_PARAMS, submission: "not_sent" }
+            );
+          }
+          mergedExpected =
+            normParam || normArg ? Object.freeze({ ...(normParam ?? {}), ...(normArg ?? {}) }) : undefined;
+        } else {
+          mergedExpected = normArg;
+        }
+      } catch (err) {
+        throw this._classifySendError(err, false);
       }
       return (await this._dispatchSendTransaction(wireParams, mergedExpected)) as T;
     }
@@ -1424,11 +1446,7 @@ export class DuskWallet {
         sent: "unknown",
         ...(hash ? { hash } : {}),
       };
-      const message =
-        uncertainty.message ??
-        (dErr.reason === "outcome_unknown"
-          ? dErr.message
-          : "Could not confirm whether this transaction was sent. Check your wallet activity before trying again.");
+      const message = uncertainty.message ?? DEFAULT_OUTCOME_UNKNOWN_MESSAGE;
       return new DuskError("outcome_unknown", message, {
         code: ERROR_CODES.DISCONNECTED,
         data: mergedData,

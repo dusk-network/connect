@@ -6,7 +6,14 @@
  */
 
 import { isDuskProviderTransport } from "../discovery.js";
-import { DuskError, ERROR_CODES, inspectOutcomeUncertainty, rpcError, toDuskError } from "../errors.js";
+import {
+  DEFAULT_OUTCOME_UNKNOWN_MESSAGE,
+  DuskError,
+  ERROR_CODES,
+  inspectOutcomeUncertainty,
+  rpcError,
+  toDuskError,
+} from "../errors.js";
 import type {
   ByteLike,
   ChainId,
@@ -602,9 +609,8 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
       const isTerminal = TERMINAL_METHODS.has(req.method);
       const isWalletOutcomeUnknown =
         !msg.ok &&
-        msg.error.code === ERROR_CODES.DISCONNECTED &&
         isPlainObject(msg.error.data) &&
-        msg.error.data.reason === "outcome_unknown";
+        (msg.error.data.reason === "outcome_unknown" || msg.error.data.sent === "unknown");
       const keepAlive = msg.ok && !isTerminal && keepOpenForFlow;
 
       // Retire session BEFORE clearing inFlight and running listeners.
@@ -635,13 +641,19 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
         const plainData = msg.error.data !== undefined ? toPlainJson(msg.error.data) : undefined;
         req.deferred.reject(
           isWalletOutcomeUnknown
-            ? new DuskError("outcome_unknown", msg.error.message, {
-                code: ERROR_CODES.DISCONNECTED,
-                submission: "unknown",
-                data: isPlainObject(plainData)
-                  ? { ...plainData, reason: "outcome_unknown", sent: "unknown" }
-                  : { reason: "outcome_unknown", sent: "unknown" },
-              })
+            ? new DuskError(
+                "outcome_unknown",
+                msg.error.code === ERROR_CODES.DISCONNECTED && msg.error.message.trim()
+                  ? msg.error.message
+                  : DEFAULT_OUTCOME_UNKNOWN_MESSAGE,
+                {
+                  code: ERROR_CODES.DISCONNECTED,
+                  submission: "unknown",
+                  data: isPlainObject(plainData)
+                    ? { ...plainData, reason: "outcome_unknown", sent: "unknown" }
+                    : { reason: "outcome_unknown", sent: "unknown" },
+                }
+              )
             : rpcError(msg.error.code, msg.error.message, plainData)
         );
       }
