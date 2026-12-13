@@ -518,6 +518,17 @@ describe("DuskWallet Parnas 0.5.0 session, multi-transport, and bug regressions"
     resolveConnect([PROFILE_0]);
     await expect(pending).rejects.toSatisfy((e: unknown) => isDuskError(e, "session_changed"));
     expect(wallet.state.session).toEqual({ status: "disconnected" });
+
+    // Re-selecting a wallet mid-connect supersedes the request, so its late reply must not bind web-1.
+    const superseded = wallet.connect({ providerId: "web-1" });
+    wallet.selectProvider("web-1");
+    wallet.selectProvider("ext-1");
+    resolveConnect([PROFILE_0]);
+    await expect(superseded).rejects.toSatisfy((e: unknown) => isDuskError(e, "provider_changed"));
+    expect(wallet.state).toMatchObject({
+      selectedProvider: { uuid: "ext-1" },
+      session: { status: "disconnected" },
+    });
     wallet.destroy();
   });
 

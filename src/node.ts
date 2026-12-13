@@ -9,10 +9,11 @@ import type {
 } from "./types.js";
 import {
   accountToHex,
+  normalizeBalance,
   normalizeContractId,
+  normalizeGasPrice,
   normalizeNodeUrl,
   normalizeTxHash,
-  normalizeU64String,
   strip0x,
   toBytes,
 } from "./values.js";
@@ -51,7 +52,7 @@ const JSON_TOKEN_RE = /"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
 const JSON_SCAN_RE = /"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[{}[\]:,]/g;
 
 function shouldRetryWithFeeder(text: string): boolean {
-  return /missing\s+feed/i.test(text) || /M\s*i\s*s\s*s\s*i\s*n\s*g\s+f\s*e\s*e\s*d/i.test(text);
+  return /m\s*i\s*s\s*s\s*i\s*n\s*g\s+f\s*e\s*e\s*d/i.test(text);
 }
 
 function hasDuplicateTopLevelKey(text: string): boolean {
@@ -222,6 +223,10 @@ async function subscribeRues(
   }
 }
 
+function abortError(reason: unknown): Error {
+  return reason instanceof Error ? reason : new Error(String(reason ?? "Aborted"));
+}
+
 function querySignal(opts?: NodeQueryOptions): AbortSignal | undefined {
   if (opts?.signal) return opts.signal;
   if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
@@ -272,72 +277,59 @@ export function createDuskNodeClient(opts: {
       return fetchWithRetry(f, url, init, callOpts.signal);
     };
 
-    if (callOpts.feeder === true || callOpts.feeder === false) {
-      const res = await doFetch(callOpts.feeder);
-      if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
-      return new Uint8Array(await res.arrayBuffer());
-    }
-
-    let res = await doFetch(false);
+    let res = await doFetch(callOpts.feeder === true);
     if (!res.ok) {
       const txt = await res.text();
-      if (!shouldRetryWithFeeder(txt)) throw new Error(txt || `HTTP ${res.status}`);
+      if (typeof callOpts.feeder === "boolean" || !shouldRetryWithFeeder(txt)) {
+        throw new Error(txt || `HTTP ${res.status}`);
+      }
       res = await doFetch(true);
       if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
     }
     return new Uint8Array(await res.arrayBuffer());
   };
 
+  const postJson = async (
+    path: string,
+    what: string,
+    invalidMessage: string,
+    queryOpts: NodeQueryOptions | undefined,
+    init: RequestInit
+  ): Promise<Record<string, unknown>> => {
+    const signal = querySignal(queryOpts);
+    const res = await f(`${baseUrl}${path}`, { method: "POST", ...init, ...(signal ? { signal } : {}) });
+    if (!res.ok) throw new Error(`Failed to fetch ${what} (HTTP ${res.status})`);
+    return parseLosslessJsonObject(await res.text(), invalidMessage);
+  };
+
   const getPublicBalance: DuskNodeClient["getPublicBalance"] = async (account, queryOpts) => {
     const key = String(account ?? "").trim();
     accountToHex(key); // validates 96-byte Base58 Moonlight key
-    const sig = querySignal(queryOpts);
-    const res = await f(`${baseUrl}/on/account:${encodeURIComponent(key)}/status`, {
-      method: "POST",
-      headers: { Accept: "application/json", "Content-Type": "application/json" },
-      body: "{}",
-      ...(sig ? { signal: sig } : {}),
-    });
-    if (!res.ok) throw new Error(`Failed to fetch public balance (HTTP ${res.status})`);
-    const body = parseLosslessJsonObject(await res.text(), "Invalid account status JSON");
-    const value = normalizeU64String(body.balance, "balance");
-    const nonce =
-      body.nonce !== undefined && body.nonce !== null
-        ? normalizeU64String(body.nonce, "nonce")
-        : undefined;
-    return Object.freeze({ value, ...(nonce !== undefined ? { nonce } : {}) });
+    const body = await postJson(
+      `/on/account:${encodeURIComponent(key)}/status`,
+      "public balance",
+      "Invalid account status JSON",
+      queryOpts,
+      { headers: { Accept: "application/json", "Content-Type": "application/json" }, body: "{}" }
+    );
+    return normalizeBalance(body.balance, body.nonce);
   };
 
   const getGasPrice: DuskNodeClient["getGasPrice"] = async (queryOpts) => {
-    const sig = querySignal(queryOpts);
-    const maxTx =
-      typeof queryOpts?.maxTransactions === "number" &&
-      Number.isFinite(queryOpts.maxTransactions) &&
-      queryOpts.maxTransactions > 0
-        ? Math.floor(queryOpts.maxTransactions)
-        : null;
-    const res = await f(`${baseUrl}/on/blocks/gas-price`, {
-      method: "POST",
+    const maxTx = queryOpts?.maxTransactions;
+    const body = await postJson("/on/blocks/gas-price", "gas price", "Invalid gas-price JSON", queryOpts, {
       headers: { Accept: "application/json" },
-      ...(maxTx !== null ? { body: String(maxTx) } : {}),
-      ...(sig ? { signal: sig } : {}),
+      ...(typeof maxTx === "number" && Number.isFinite(maxTx) && maxTx > 0
+        ? { body: String(Math.floor(maxTx)) }
+        : {}),
     });
-    if (!res.ok) throw new Error(`Failed to fetch gas price (HTTP ${res.status})`);
-    const body = parseLosslessJsonObject(await res.text(), "Invalid gas-price JSON");
-    return Object.freeze({
-      average: normalizeU64String(body.average, "gasPrice.average"),
-      max: normalizeU64String(body.max, "gasPrice.max"),
-      median: normalizeU64String(body.median, "gasPrice.median"),
-      min: normalizeU64String(body.min, "gasPrice.min"),
-    });
+    return normalizeGasPrice(body);
   };
 
   const waitForTx: DuskNodeClient["waitForTx"] = async (hash, waitOpts = {}) => {
     const tx = normalizeTxHash(hash);
     const signal = waitOpts.signal;
-    if (signal?.aborted) {
-      throw signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason ?? "Aborted"));
-    }
+    if (signal?.aborted) throw abortError(signal.reason);
     if (typeof WebSocket === "undefined") {
       return Object.freeze({
         status: "unavailable",
@@ -396,8 +388,7 @@ export function createDuskNodeClient(opts: {
       const onAbort = () => {
         if (finished) return;
         cleanup();
-        const reason = signal?.reason;
-        reject(reason instanceof Error ? reason : new Error(String(reason ?? "Aborted")));
+        reject(abortError(signal?.reason));
       };
 
       signal?.addEventListener("abort", onAbort, { once: true });

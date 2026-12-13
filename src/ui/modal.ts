@@ -60,17 +60,17 @@ const PRIMARY_TEXT: Record<UiStatus, string> = {
   connected: "Disconnect",
 };
 
-function deriveStatus(st: DuskWalletState | null): UiStatus {
+export function deriveStatus(st: DuskWalletState | null): UiStatus {
   if (!st || st.providers.length === 0) return "missing";
   return st.session.status;
 }
 
-function networkLabel(st: DuskWalletState | null): string {
+export function networkLabel(st: DuskWalletState | null): string {
   if (!st || st.session.status === "disconnected" || !st.session.network) return "";
   return st.session.network.networkName || st.session.network.chainId;
 }
 
-function shortenMiddle(s: string, left = 6, right = 4): string {
+export function shortenMiddle(s: string, left = 6, right = 4): string {
   if (!s || s.length <= left + right + 3) return s;
   return `${s.slice(0, left)}…${s.slice(-right)}`;
 }
@@ -167,6 +167,16 @@ export function createDuskConnectModal(
   const onKeyDown = (ev: KeyboardEvent) => {
     if (ev.key === "Escape") close();
   };
+
+  function showError(message: string): void {
+    errorText = message;
+    if (openState) render(wallet.state);
+  }
+
+  function showConnectError(err: unknown): void {
+    const cancelled = isDuskError(err, "user_rejected") || isDuskError(err, "popup_blocked_cancelled");
+    showError(cancelled ? "Connection cancelled." : err instanceof Error ? err.message : "Connection failed.");
+  }
 
   function ensureHost(): ShadowRoot {
     if (shadow) return shadow;
@@ -298,15 +308,7 @@ export function createDuskConnectModal(
               close();
             }
           })
-          .catch((err) => {
-            errorText =
-              isDuskError(err, "user_rejected") || isDuskError(err, "popup_blocked_cancelled")
-                ? "Connection cancelled."
-                : err instanceof Error
-                  ? err.message
-                  : "Connection failed.";
-            if (openState) render(wallet.state);
-          });
+          .catch(showConnectError);
       });
     }
 
@@ -317,21 +319,12 @@ export function createDuskConnectModal(
         return;
       }
       if (status === "connected") {
-        void wallet.disconnect().catch((err) => {
-          errorText = err instanceof Error ? err.message : "Disconnect failed.";
-          if (openState) render(wallet.state);
-        });
+        void wallet
+          .disconnect()
+          .catch((err) => showError(err instanceof Error ? err.message : "Disconnect failed."));
         return;
       }
-      void wallet.connect(options.connectOptions).catch((err) => {
-        errorText =
-          isDuskError(err, "user_rejected") || isDuskError(err, "popup_blocked_cancelled")
-            ? "Connection cancelled."
-            : err instanceof Error
-              ? err.message
-              : "Connection failed.";
-        if (openState) render(wallet.state);
-      });
+      void wallet.connect(options.connectOptions).catch(showConnectError);
     });
   }
 
