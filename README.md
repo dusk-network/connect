@@ -21,6 +21,9 @@ import {
 
 const webWallet = createWebPopupProviderDetail({
   connectUrl: "https://wallet.dusk.network/connect.html",
+  onPopupBlocked(ctx) {
+    // Show a retry/cancel prompt; call ctx.retry() inside a click handler or ctx.cancel()
+  },
 });
 
 const wallet = createDuskWallet({
@@ -37,23 +40,22 @@ wallet.subscribe((state) => {
 // Select and connect in one synchronous user click gesture
 await wallet.connect({ providerId: webWallet.info.uuid });
 
-// Pin expected wallet context on signing/sending operations
+// Connected session context is auto-pinned and can be tightened with explicit `expected`
 try {
-  const account =
-    wallet.state.session.status === "connected" ? wallet.state.session.profile.account : null;
   const tx = await wallet.sendTransaction({
     kind: "transfer",
     privacy: "public",
     to: "<recipient>",
     amount: "1000000000",
-    expected: account ? { chainId: "dusk:2", account } : { chainId: "dusk:2" },
+    expected: { chainId: "dusk:2" },
   });
   console.log("Submitted:", tx.hash);
 } catch (err) {
-  if (isDuskError(err, "outcome_unknown")) {
+  if (isDuskError(err) && err.submission === "unknown") {
+    // Equivalent to `isDuskError(err, "outcome_unknown")`:
     // Ask the user to check wallet Activity before retrying
-  } else if (isDuskError(err, "user_rejected")) {
-    // Safe to retry
+  } else if (isDuskError(err, "user_rejected") || isDuskError(err, "popup_blocked_cancelled")) {
+    // Safe to retry (`err.submission === "not_sent"`)
   }
 }
 ```

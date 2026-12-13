@@ -299,11 +299,12 @@ export function createDuskConnectModal(
             }
           })
           .catch((err) => {
-            errorText = isDuskError(err, "user_rejected")
-              ? "Connection cancelled."
-              : err instanceof Error
-                ? err.message
-                : "Connection failed.";
+            errorText =
+              isDuskError(err, "user_rejected") || isDuskError(err, "popup_blocked_cancelled")
+                ? "Connection cancelled."
+                : err instanceof Error
+                  ? err.message
+                  : "Connection failed.";
             if (openState) render(wallet.state);
           });
       });
@@ -323,11 +324,12 @@ export function createDuskConnectModal(
         return;
       }
       void wallet.connect(options.connectOptions).catch((err) => {
-        errorText = isDuskError(err, "user_rejected")
-          ? "Connection cancelled."
-          : err instanceof Error
-            ? err.message
-            : "Connection failed.";
+        errorText =
+          isDuskError(err, "user_rejected") || isDuskError(err, "popup_blocked_cancelled")
+            ? "Connection cancelled."
+            : err instanceof Error
+              ? err.message
+              : "Connection failed.";
         if (openState) render(wallet.state);
       });
     });

@@ -38,6 +38,7 @@ export class DuskConnectButtonElement extends BaseHTMLElement {
   private _shadow: ShadowRoot | null = null;
   private _wallet: DuskWallet | null = null;
   private _ownsWallet = false;
+  private _teardownQueued = false;
   private _modal: DuskConnectModal | null = null;
   private _unsub: (() => void) | null = null;
   private _walletOptions: DuskWalletOptions | undefined = undefined;
@@ -82,6 +83,7 @@ export class DuskConnectButtonElement extends BaseHTMLElement {
   }
 
   connectedCallback(): void {
+    this._teardownQueued = false;
     if (!this._shadow) {
       this._shadow = this.attachShadow({ mode: "open" });
     }
@@ -89,7 +91,12 @@ export class DuskConnectButtonElement extends BaseHTMLElement {
   }
 
   disconnectedCallback(): void {
-    this._teardown();
+    this._teardownQueued = true;
+    queueMicrotask(() => {
+      if (!this._teardownQueued || this.isConnected) return;
+      this._teardownQueued = false;
+      this._teardown();
+    });
   }
 
   attributeChangedCallback(): void {

@@ -161,7 +161,9 @@ export function createDuskContract(opts: CreateDuskContractOptions): DuskContrac
   ): Promise<TxHandle> => {
     const wallet = opts.wallet;
     if (!wallet) {
-      throw new DuskError("unsupported", "Cannot write contract without a configured `wallet`");
+      throw new DuskError("unsupported", "Cannot write contract without a configured `wallet`", {
+        submission: "not_sent",
+      });
     }
 
     if (wallet.state.session.status !== "connected") {
@@ -170,6 +172,7 @@ export function createDuskContract(opts: CreateDuskContractOptions): DuskContrac
       } else {
         throw new DuskError("unauthorized", "Wallet must be connected before writing to a contract", {
           code: ERROR_CODES.UNAUTHORIZED,
+          submission: "not_sent",
         });
       }
     }
@@ -177,6 +180,7 @@ export function createDuskContract(opts: CreateDuskContractOptions): DuskContrac
     if (wallet.state.session.status !== "connected") {
       throw new DuskError("unauthorized", "Wallet must be connected before writing to a contract", {
         code: ERROR_CODES.UNAUTHORIZED,
+        submission: "not_sent",
       });
     }
 
@@ -192,18 +196,22 @@ export function createDuskContract(opts: CreateDuskContractOptions): DuskContrac
         wallet.provider !== startProvider ||
         (wallet.state.selectedProvider?.uuid ?? null) !== startProviderUuid
       ) {
-        throw new DuskError("provider_changed", "Wallet provider changed while switching network");
+        throw new DuskError("provider_changed", "Wallet provider changed while switching network", {
+          submission: "not_sent",
+        });
       }
       if (wallet.state.session.status !== "connected") {
         throw new DuskError("session_changed", "Wallet disconnected or locked while switching network", {
           code: ERROR_CODES.DISCONNECTED,
           data: { reason: "session_changed" },
+          submission: "not_sent",
         });
       }
       if (wallet.state.session.profile.account !== startAccount) {
         throw new DuskError("context_changed", "Connected wallet account changed while switching network", {
           code: ERROR_CODES.DISCONNECTED,
           data: { reason: "context_changed" },
+          submission: "not_sent",
         });
       }
     }
@@ -227,18 +235,22 @@ export function createDuskContract(opts: CreateDuskContractOptions): DuskContrac
       wallet.provider !== startProvider ||
       (wallet.state.selectedProvider?.uuid ?? null) !== startProviderUuid
     ) {
-      throw new DuskError("provider_changed", "Wallet provider changed while preparing transaction");
+      throw new DuskError("provider_changed", "Wallet provider changed while preparing transaction", {
+        submission: "not_sent",
+      });
     }
     if (wallet.state.session.status !== "connected") {
       throw new DuskError("session_changed", "Wallet disconnected or locked while preparing transaction", {
         code: ERROR_CODES.DISCONNECTED,
         data: { reason: "session_changed" },
+        submission: "not_sent",
       });
     }
     if (wallet.state.session.profile.account !== startAccount) {
       throw new DuskError("context_changed", "Connected wallet account changed while preparing transaction", {
         code: ERROR_CODES.DISCONNECTED,
         data: { reason: "context_changed" },
+        submission: "not_sent",
       });
     }
     const currentChainId = wallet.state.session.network?.chainId ?? null;
@@ -246,7 +258,7 @@ export function createDuskContract(opts: CreateDuskContractOptions): DuskContrac
       throw new DuskError(
         "context_changed",
         `Wallet is on ${currentChainId ?? "an unknown network"}, expected ${activeNetwork.chainId}`,
-        { code: ERROR_CODES.DISCONNECTED, data: { reason: "context_changed" } }
+        { code: ERROR_CODES.DISCONNECTED, data: { reason: "context_changed" }, submission: "not_sent" }
       );
     }
 

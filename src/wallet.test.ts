@@ -1482,5 +1482,157 @@ describe("DuskWallet Parnas 0.5.0 session, multi-transport, and bug regressions"
       isDuskError(e, "disconnected")
     );
     expect(fakeHost.open).toHaveBeenCalledTimes(1);
+
+    // 4. Wrapped uncertainty, explicit submission: "unknown", malformed optional metadata,
+    // params.expected on request("dusk_sendTransaction"), and destroy() halting background continuations
+    for (const viaRequest of [false, true]) {
+      const dispatch = (w: ReturnType<typeof createDuskWallet>) =>
+        viaRequest
+          ? w.request("dusk_sendTransaction", {
+              kind: "transfer",
+              privacy: "public",
+              to: ACCT_1,
+              amount: "1",
+            })
+          : w.sendTransaction({
+              kind: "transfer",
+              privacy: "public",
+              to: ACCT_1,
+              amount: "1",
+            });
+
+      for (const errPayload of [
+        {
+          code: 4100,
+          message: "Unauthorized",
+          data: { detail: "wrapper" },
+          cause: { code: -32603, data: { sent: "unknown", hash: HASH } },
+        },
+        new DuskError("unauthorized", "Unauthorized", { code: 4100, submission: "unknown" }),
+        {
+          code: 4900,
+          data: { reason: "outcome_unknown", sent: "unknown", hash: HASH },
+          cause: new DuskError("user_rejected", "User rejected", { code: 4001 }),
+        },
+      ]) {
+        const extUnc = createMockProvider({
+          uuid: "ext-unc",
+          initialAuthorized: true,
+          initialChainId: "dusk:2",
+          initialNode: TESTNET,
+          initialProfiles: [PROFILE_0],
+          handler: () => {
+            throw errPayload;
+          },
+        });
+        const wUnc = createDuskWallet({ provider: extUnc.provider, autoRefresh: false, storageKey: null });
+        await expect(dispatch(wUnc)).rejects.toSatisfy((e: unknown) =>
+          isDuskError(e, "outcome_unknown") && e.submission === "unknown"
+        );
+        wUnc.destroy();
+      }
+
+      // Malformed optional nonce / nullifiers must NEVER throw TypeError or discard a valid 64-hex hash!
+      const extMeta = createMockProvider({
+        uuid: "ext-meta",
+        initialAuthorized: true,
+        initialChainId: "dusk:2",
+        initialNode: TESTNET,
+        initialProfiles: [PROFILE_0],
+        handler: () => ({
+          hash: HASH,
+          nonce: { toString: null },
+          nullifiers: ["ok", { toString: null }],
+        }),
+      });
+      const wMeta = createDuskWallet({ provider: extMeta.provider, autoRefresh: false, storageKey: null });
+      const res = (await dispatch(wMeta)) as { hash: string; nonce?: string; nullifiers?: readonly string[] };
+      expect(res.hash).toBe(HASH);
+      expect(res.nonce).toBeUndefined();
+      expect(res.nullifiers).toBeUndefined();
+      wMeta.destroy();
+    }
+
+    // request("dusk_sendTransaction", { ..., expected }) honors and strips params.expected
+    const extReqExp = createMockProvider({
+      uuid: "ext-req-exp",
+      initialAuthorized: true,
+      initialChainId: "dusk:2",
+      initialNode: TESTNET,
+      initialProfiles: [PROFILE_0],
+      handler: () => ({ hash: HASH }),
+    });
+    const wReqExp = createDuskWallet({ provider: extReqExp.provider, autoRefresh: false, storageKey: null });
+    await expect(
+      wReqExp.request("dusk_sendTransaction", {
+        kind: "transfer",
+        privacy: "public",
+        to: ACCT_1,
+        amount: "1",
+        expected: { chainId: "dusk:1" },
+      })
+    ).rejects.toSatisfy((e: unknown) => isDuskError(e, "context_changed") && e.submission === "not_sent");
+    expect(extReqExp.calls).toHaveLength(0);
+    await wReqExp.request("dusk_sendTransaction", {
+      kind: "transfer",
+      privacy: "public",
+      to: ACCT_1,
+      amount: "1",
+      expected: { chainId: "dusk:2", account: ACCT_0 },
+    });
+    expect(extReqExp.calls[0]?.expected).toEqual({ chainId: "dusk:2", account: ACCT_0 });
+    expect("expected" in (extReqExp.calls[0]?.params as Record<string, unknown>)).toBe(false);
+    wReqExp.destroy();
+
+    // destroy() inside a connect() subscriber blocks background dusk_getCapabilities, and
+    // destroy() during pending unsupported balance/gas calls blocks node fetch() fallback!
+    const extBg = createMockProvider({
+      uuid: "ext-bg",
+      handler: (req) => {
+        if (req.method === "dusk_requestProfiles") {
+          extBg.setState({ isAuthorized: true, chainId: "dusk:2", node: TESTNET, profiles: [PROFILE_0] });
+          return [PROFILE_0];
+        }
+        return null;
+      },
+    });
+    const wBg = createDuskWallet({ provider: extBg.provider, autoRefresh: false, storageKey: null });
+    wBg.subscribe((st) => {
+      if (st.session.status === "connected") wBg.destroy();
+    });
+    await wBg.connect();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(extBg.calls.filter((c) => c.method === "dusk_getCapabilities")).toHaveLength(0);
+
+    let rejectBal!: (e: unknown) => void;
+    let rejectGas!: (e: unknown) => void;
+    const nodeFetch = vi.fn();
+    const extNodeStop = createMockProvider({
+      uuid: "ext-node-stop",
+      initialAuthorized: true,
+      initialChainId: "dusk:2",
+      initialNode: TESTNET,
+      initialProfiles: [PROFILE_0],
+      handler: (req) => {
+        if (req.method === "dusk_getPublicBalance") return new Promise((_r, rej) => (rejectBal = rej));
+        if (req.method === "dusk_estimateGas") return new Promise((_r, rej) => (rejectGas = rej));
+        return null;
+      },
+    });
+    const wNodeStop = createDuskWallet({
+      provider: extNodeStop.provider,
+      nodeUrl: TESTNET.nodeUrl,
+      fetch: nodeFetch as unknown as typeof fetch,
+      autoRefresh: false,
+      storageKey: null,
+    });
+    const pBal = wNodeStop.getPublicBalance();
+    const pGas = wNodeStop.estimateGas();
+    wNodeStop.destroy();
+    rejectBal({ code: 4200, message: "Unsupported" });
+    rejectGas({ code: 4200, message: "Unsupported" });
+    await expect(pBal).rejects.toMatchObject({ reason: "disconnected" });
+    await expect(pGas).rejects.toMatchObject({ reason: "disconnected" });
+    expect(nodeFetch).not.toHaveBeenCalled();
   });
 });

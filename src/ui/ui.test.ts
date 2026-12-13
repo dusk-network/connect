@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createDuskWallet } from "../wallet.js";
 import {
   DUSK_CONNECT_BUTTON_TAG,
@@ -150,5 +150,109 @@ describe("side-effect-free UI (modal, connect button, appkit)", () => {
 
     modal.destroy();
     wallet.destroy();
+  });
+
+  it("preserves owned web-popup provider across DOM reparenting and shows 'Connection cancelled.' on popup_blocked_cancelled", async () => {
+    defineDuskConnectButton();
+    const popupDestroy = vi.fn();
+    const fakePopup = {
+      closed: false,
+      focus: vi.fn(),
+      close: vi.fn(),
+      postMessage: vi.fn(),
+    };
+    const hostWin = {
+      location: { origin: "https://app.dusk.network" },
+      open: vi.fn(() => fakePopup as unknown as Window),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as Window;
+
+    const { createWebPopupProviderDetail } = await import("../popup/provider.js");
+    const webDetail = createWebPopupProviderDetail({
+      connectUrl: "https://wallet.dusk.network/connect.html",
+      windowRef: hostWin,
+    });
+    const origDestroy = webDetail.provider.destroy.bind(webDetail.provider);
+    webDetail.provider.destroy = () => {
+      popupDestroy();
+      origDestroy();
+    };
+
+    const parentA = document.createElement("div");
+    const parentB = document.createElement("div");
+    document.body.appendChild(parentA);
+    document.body.appendChild(parentB);
+
+    const el = document.createElement(DUSK_CONNECT_BUTTON_TAG) as HTMLElement & {
+      walletOptions: unknown;
+      wallet: ReturnType<typeof createDuskWallet> | null;
+    };
+    el.walletOptions = { providers: [webDetail], autoRefresh: false, storageKey: null };
+    parentA.appendChild(el);
+    expect(el.wallet).not.toBeNull();
+
+    // Moving the element to another parent fires disconnectedCallback -> connectedCallback synchronously
+    // and must NOT destroy the owned wallet or its configured web-popup provider!
+    parentB.appendChild(el);
+    await Promise.resolve();
+    expect(popupDestroy).not.toHaveBeenCalled();
+    expect(el.wallet?.prepareProviderGesture()).toBe(true);
+
+    // Permanently removing the element tears down cleanly after a microtask
+    el.remove();
+    await Promise.resolve();
+    expect(popupDestroy).toHaveBeenCalledTimes(1);
+    parentA.remove();
+    parentB.remove();
+
+    // Modal maps popup_blocked_cancelled to "Connection cancelled." (both single- and multi-provider clicks)
+    const blockedWeb = createMockProvider({
+      uuid: "web-blocked",
+      name: "Dusk Web Wallet",
+      rdns: "network.dusk.web",
+      transport: "web",
+      handler: (req) => {
+        if (req.method === "dusk_requestProfiles") {
+          throw {
+            code: 4001,
+            message: "User cancelled opening the Dusk Web Wallet popup",
+            data: { reason: "popup_blocked_cancelled", sent: false },
+          };
+        }
+        return null;
+      },
+    });
+    const otherExt = createMockProvider({
+      uuid: "ext-other",
+      name: "Other Wallet",
+      rdns: "wallet.other",
+    });
+
+    // Primary button path (e.g. single provider selected)
+    const wSingle = createDuskWallet({ providers: [blockedWeb.detail], autoRefresh: false, storageKey: null });
+    const mSingle = createDuskConnectModal(wSingle);
+    mSingle.open();
+    const sRoot = document.querySelector<HTMLElement>("[data-dusk-connect-modal]")!.shadowRoot!;
+    sRoot.querySelector<HTMLButtonElement>('[data-action="primary"]')!.click();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(sRoot.querySelector(".dconnect-msg")?.textContent).toBe("Connection cancelled.");
+    mSingle.destroy();
+    wSingle.destroy();
+
+    // Provider row click path
+    const wMulti = createDuskWallet({
+      providers: [blockedWeb.detail, otherExt.detail],
+      autoRefresh: false,
+      storageKey: null,
+    });
+    const mMulti = createDuskConnectModal(wMulti);
+    mMulti.open();
+    const mRoot = document.querySelector<HTMLElement>("[data-dusk-connect-modal]")!.shadowRoot!;
+    mRoot.querySelector<HTMLButtonElement>('[data-provider-id="web-blocked"]')!.click();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(mRoot.querySelector(".dconnect-msg")?.textContent).toBe("Connection cancelled.");
+    mMulti.destroy();
+    wMulti.destroy();
   });
 });

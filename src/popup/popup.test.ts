@@ -557,4 +557,162 @@ describe("popup protocol security & lifecycle", () => {
     await expect(reqPromise).resolves.toEqual([{ profileId: "p0", account: "acct0" }]);
     provider.destroy();
   });
+
+  it("tags pre-dispatch send errors as not_sent, closes retried popups on destroy/throw, and clears stale keepOpenForFlow", async () => {
+    // 1. Pre-dispatch dusk_sendTransaction errors always carry sent: false & submission: "not_sent"
+    const pDestroyed = createWebPopupProvider({
+      connectUrl: CONNECT_URL,
+      windowRef: makeFakeHostWindow(() => null).host,
+    });
+    pDestroyed.destroy();
+    const validTransfer = { kind: "transfer", privacy: "public", to: "acct1", amount: "1" };
+    await expect(
+      pDestroyed.request({ method: "dusk_sendTransaction", params: validTransfer })
+    ).rejects.toSatisfy(
+      (e: unknown) =>
+        isDuskError(e, "disconnected") && (e.data as { sent?: unknown })?.sent === false
+    );
+
+    const pThrow = createWebPopupProvider({
+      connectUrl: CONNECT_URL,
+      windowRef: makeFakeHostWindow(() => null).host,
+      onPopupBlocked: () => {
+        throw new Error("ui prompt crashed");
+      },
+    });
+    await expect(
+      pThrow.request({ method: "dusk_sendTransaction", params: validTransfer })
+    ).rejects.toSatisfy(
+      (e: unknown) =>
+        isDuskError(e) &&
+        e.submission === "not_sent" &&
+        (e.data as { sent?: unknown })?.sent === false &&
+        /ui prompt crashed/.test(e.message)
+    );
+    pThrow.destroy();
+
+    // Oversized envelope AND BigInt in display both fail before postMessage with submission: "not_sent"
+    for (const badParams of [
+      {
+        kind: "contract_call",
+        privacy: "public",
+        contractId: "0x" + "11".repeat(32),
+        fnName: "ping",
+        fnArgs: "0x" + "aa".repeat(200_000),
+      },
+      {
+        kind: "contract_call",
+        privacy: "public",
+        contractId: "0x" + "11".repeat(32),
+        fnName: "ping",
+        display: { bad: 1n },
+      },
+    ]) {
+      const popup = makeFakePopupWindow();
+      const { host, deliver } = makeFakeHostWindow(() => popup.win);
+      const pEncode = createWebPopupProvider({ connectUrl: CONNECT_URL, windowRef: host });
+      const reqP = pEncode.request({ method: "dusk_sendTransaction", params: badParams });
+      deliver(
+        WALLET_ORIGIN,
+        popup.win,
+        encodePopupEnvelope({ protocol: POPUP_PROTOCOL_ID, v: POPUP_PROTOCOL_VERSION, type: "READY", boot: BOOT })
+      );
+      await expect(reqP).rejects.toSatisfy(
+        (e: unknown) =>
+          isDuskError(e) &&
+          e.submission === "not_sent" &&
+          (e.data as { sent?: unknown })?.sent === false
+      );
+      expect(
+        popup.posted.filter((entry) => {
+          const parsed = parsePopupEnvelope(entry.data);
+          return parsed.ok && parsed.msg.type === "REQ";
+        })
+      ).toHaveLength(0);
+      pEncode.destroy();
+    }
+
+    // 2. retry() followed immediately by destroy() OR callback throw closes the opened window
+    for (const mode of ["destroy", "throw"] as const) {
+      const retryPopup = makeFakePopupWindow();
+      let calls = 0;
+      const { host } = makeFakeHostWindow(() => (++calls === 1 ? null : retryPopup.win));
+      let provider!: ReturnType<typeof createWebPopupProvider>;
+      provider = createWebPopupProvider({
+        connectUrl: CONNECT_URL,
+        windowRef: host,
+        onPopupBlocked: (ctx) => {
+          expect(ctx.retry()).toBe(true);
+          if (mode === "destroy") {
+            provider.destroy();
+          } else {
+            throw new Error("post-retry crash");
+          }
+        },
+      });
+      await expect(provider.request({ method: "dusk_requestProfiles" })).rejects.toThrow();
+      expect(retryPopup.raw.close).toHaveBeenCalled();
+      provider.destroy();
+    }
+
+    // 3. Stale keepOpenForFlow is cleared after (a) blocked prepare with no request,
+    // (b) manually closed prepared popup before poll, and (c) closePreparedPopup() during in-flight request
+    for (const mode of ["blocked_prepare", "dead_prepared", "close_mid_flight"] as const) {
+      const popups = [makeFakePopupWindow(), makeFakePopupWindow()];
+      let idx = 0;
+      const { host, deliver } = makeFakeHostWindow(() => {
+        if (mode === "blocked_prepare" && idx === 0) {
+          idx++;
+          return null;
+        }
+        return popups[idx++]?.win ?? null;
+      });
+      const pFlow = createWebPopupProvider({ connectUrl: CONNECT_URL, windowRef: host });
+
+      if (mode === "blocked_prepare") {
+        expect(pFlow.prepareFromGesture({ keepOpenForFlow: true })).toBe(false);
+        await Promise.resolve(); // microtask clears orphaned keepOpenForFlow
+      } else if (mode === "dead_prepared") {
+        expect(pFlow.prepareFromGesture({ keepOpenForFlow: true })).toBe(true);
+        popups[0]!.raw.closed = true; // closed manually before 250ms poll runs
+      } else {
+        expect(pFlow.prepareFromGesture({ keepOpenForFlow: true })).toBe(true);
+      }
+
+      const activePopup = mode === "close_mid_flight" ? popups[0]! : popups[1]!;
+      const reqP = pFlow.request({ method: "dusk_requestProfiles" });
+      deliver(
+        WALLET_ORIGIN,
+        activePopup.win,
+        encodePopupEnvelope({ protocol: POPUP_PROTOCOL_ID, v: POPUP_PROTOCOL_VERSION, type: "READY", boot: BOOT })
+      );
+      await new Promise((r) => setTimeout(r, 0));
+      if (mode === "close_mid_flight") {
+        // Calling closePreparedPopup while in-flight keeps the active popup alive until RES,
+        // but clears keepOpenForFlow so RES closes it cleanly!
+        pFlow.closePreparedPopup();
+        expect(activePopup.raw.close).not.toHaveBeenCalled();
+      }
+      const req = parsePopupEnvelope(activePopup.posted[0]?.data);
+      if (!req.ok || req.msg.type !== "REQ") throw new Error("expected REQ");
+      deliver(
+        WALLET_ORIGIN,
+        activePopup.win,
+        encodePopupEnvelope({
+          protocol: POPUP_PROTOCOL_ID,
+          v: POPUP_PROTOCOL_VERSION,
+          type: "RES",
+          boot: BOOT,
+          sessionId: req.msg.sessionId,
+          requestId: req.msg.requestId,
+          ok: true,
+          result: [{ profileId: "p0", account: "acct0" }],
+          state: { authorized: true, chainId: "dusk:2", profiles: [{ profileId: "p0", account: "acct0" }] },
+        })
+      );
+      await reqP;
+      expect(activePopup.raw.close).toHaveBeenCalledTimes(1);
+      pFlow.destroy();
+    }
+  });
 });

@@ -69,7 +69,9 @@ export class DuskError extends Error {
     if (options.data !== undefined) {
       this.data = options.data;
     }
-    if (options.submission === "not_sent" || options.submission === "unknown") {
+    if (reason === "outcome_unknown") {
+      this.submission = "unknown";
+    } else if (options.submission === "not_sent" || options.submission === "unknown") {
       this.submission = options.submission;
     }
     if (options.cause !== undefined) {
@@ -89,12 +91,12 @@ const DATA_REASON_MAP: Readonly<Record<string, DuskErrorReason>> = Object.freeze
 function inferReason(code: number | undefined, data: unknown, fallback: DuskErrorReason): DuskErrorReason {
   if (data && typeof data === "object" && !Array.isArray(data)) {
     const rec = data as Record<string, unknown>;
+    if (rec.sent === "unknown") {
+      return "outcome_unknown";
+    }
     if (typeof rec.reason === "string") {
       const mapped = DATA_REASON_MAP[rec.reason];
       if (mapped) return mapped;
-    }
-    if (rec.sent === "unknown") {
-      return "outcome_unknown";
     }
   }
   switch (code) {
@@ -125,33 +127,152 @@ export function rpcError(code: number, message: string, data?: unknown): DuskErr
   });
 }
 
-/**
- * Normalize any unknown thrown value (unwrapping a nested {@link DuskError} or wire error
- * across up to 4 `.cause` hops) into a {@link DuskError}.
- */
-export function toDuskError(err: unknown, fallbackReason: DuskErrorReason = "internal"): DuskError {
-  if (err instanceof DuskError) return err;
+function asPlainData(data: unknown): Record<string, unknown> | null {
+  return data && typeof data === "object" && !Array.isArray(data)
+    ? (data as Record<string, unknown>)
+    : null;
+}
+
+/** @internal Scan up to 4 `.cause` hops for any post-dispatch outcome uncertainty signal. */
+export function inspectOutcomeUncertainty(err: unknown): {
+  uncertain: boolean;
+  error?: DuskError;
+  hash?: string;
+  data?: Record<string, unknown>;
+  message?: string;
+} {
   const seen = new Set<unknown>();
   let cur: unknown = err;
-  let code: number | undefined;
-  let data: unknown;
+  let uncertain = false;
+  let uncertainError: DuskError | undefined;
+  let hash: string | undefined;
+  let uncertainData: Record<string, unknown> | undefined;
+  let uncertainMessage: string | undefined;
+
   for (let depth = 0; depth <= 4 && cur != null && !seen.has(cur); depth++) {
     seen.add(cur);
-    if (cur instanceof DuskError) return cur;
+    if (cur instanceof DuskError) {
+      const data = asPlainData(cur.data);
+      const hopHash = typeof data?.hash === "string" && data.hash.trim() ? data.hash.trim() : undefined;
+      if (!hash && hopHash) hash = hopHash;
+      if (
+        cur.submission === "unknown" ||
+        cur.reason === "outcome_unknown" ||
+        data?.reason === "outcome_unknown" ||
+        data?.sent === "unknown"
+      ) {
+        uncertain = true;
+        if (!uncertainError && cur.reason === "outcome_unknown" && cur.submission === "unknown") {
+          uncertainError = cur;
+        }
+        if (!uncertainData && data) uncertainData = data;
+        if (!uncertainMessage && cur.reason === "outcome_unknown" && cur.message.trim()) {
+          uncertainMessage = cur.message;
+        }
+      }
+      cur = cur.cause;
+      continue;
+    }
     if (typeof cur === "object") {
       const rec = cur as Record<string, unknown>;
-      if (code === undefined && typeof rec.code === "number" && Number.isFinite(rec.code)) {
-        code = rec.code;
-      }
-      if (data === undefined && rec.data !== undefined) {
-        data = rec.data;
+      const data = asPlainData(rec.data);
+      const hopHash = typeof data?.hash === "string" && data.hash.trim() ? data.hash.trim() : undefined;
+      if (!hash && hopHash) hash = hopHash;
+      if (data?.reason === "outcome_unknown" || data?.sent === "unknown") {
+        uncertain = true;
+        if (!uncertainData) uncertainData = data;
+        if (
+          !uncertainMessage &&
+          typeof rec.message === "string" &&
+          rec.message.trim() &&
+          (data?.reason === "outcome_unknown" ||
+            rec.code === undefined ||
+            rec.code === ERROR_CODES.DISCONNECTED)
+        ) {
+          uncertainMessage = rec.message;
+        }
       }
       cur = rec.cause;
     } else {
       break;
     }
   }
+
+  return {
+    uncertain,
+    ...(uncertainError ? { error: uncertainError } : {}),
+    ...(hash ? { hash } : {}),
+    ...(uncertainData ? { data: uncertainData } : {}),
+    ...(uncertainMessage ? { message: uncertainMessage } : {}),
+  };
+}
+
+/**
+ * Normalize any unknown thrown value (unwrapping a nested {@link DuskError} or wire error
+ * across up to 4 `.cause` hops) into a {@link DuskError}.
+ *
+ * Any outcome-uncertainty signal (`outcome_unknown`, `sent: "unknown"`, `submission: "unknown"`)
+ * anywhere in the bounded cause chain takes precedence over conflicting rejection/unauthorized codes.
+ */
+export function toDuskError(err: unknown, fallbackReason: DuskErrorReason = "internal"): DuskError {
+  const uncertainty = inspectOutcomeUncertainty(err);
+  if (uncertainty.uncertain) {
+    if (
+      uncertainty.error &&
+      (!uncertainty.hash || asPlainData(uncertainty.error.data)?.hash === uncertainty.hash)
+    ) {
+      return uncertainty.error;
+    }
+    const mergedData: Record<string, unknown> = {
+      ...(uncertainty.data ?? {}),
+      reason: "outcome_unknown",
+      sent: "unknown",
+      ...(uncertainty.hash ? { hash: uncertainty.hash } : {}),
+    };
+    return new DuskError(
+      "outcome_unknown",
+      uncertainty.message ??
+        "Could not confirm whether this transaction was sent. Check your wallet activity before trying again.",
+      {
+        code: ERROR_CODES.DISCONNECTED,
+        data: mergedData,
+        submission: "unknown",
+        cause: err,
+      }
+    );
+  }
+
+  if (err instanceof DuskError) return err;
+
   const record = err && typeof err === "object" ? (err as Record<string, unknown>) : null;
+  const outerCode =
+    typeof record?.code === "number" && Number.isFinite(record.code) ? record.code : undefined;
+  const outerData = record?.data;
+  const outerHasSignal = outerCode !== undefined || outerData !== undefined;
+
+  let code = outerCode;
+  let data = outerData;
+  if (!outerHasSignal) {
+    const seen = new Set<unknown>();
+    let cur: unknown = err;
+    for (let depth = 0; depth <= 4 && cur != null && !seen.has(cur); depth++) {
+      seen.add(cur);
+      if (cur instanceof DuskError) return cur;
+      if (typeof cur === "object") {
+        const rec = cur as Record<string, unknown>;
+        if (code === undefined && typeof rec.code === "number" && Number.isFinite(rec.code)) {
+          code = rec.code;
+        }
+        if (data === undefined && rec.data !== undefined) {
+          data = rec.data;
+        }
+        cur = rec.cause;
+      } else {
+        break;
+      }
+    }
+  }
+
   const reason = inferReason(code, data, fallbackReason);
   const message =
     err instanceof Error

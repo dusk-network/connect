@@ -3,7 +3,7 @@ import {
   isDuskProvider,
   subscribeDuskProviders,
 } from "./discovery.js";
-import { DuskError, ERROR_CODES, toDuskError } from "./errors.js";
+import { DuskError, ERROR_CODES, inspectOutcomeUncertainty, toDuskError } from "./errors.js";
 import { createDuskNodeClient } from "./node.js";
 import { isWebPopupProvider, type PrepareFromGestureOptions } from "./popup/provider.js";
 import {
@@ -646,7 +646,7 @@ export class DuskWallet {
     this._notify();
 
     // Fetch static capabilities once if not yet cached, without re-querying profiles.
-    if (!this._capabilities) {
+    if (!this._destroyed && this._gen === boundGen && !this._capabilities) {
       const capsNetRev = this._networkRev;
       void withReadTimeout(
         entry.provider.request({ method: "dusk_getCapabilities" }),
@@ -1010,6 +1010,11 @@ export class DuskWallet {
         if (dErr.reason !== "unsupported") throw dErr;
       }
     }
+    if (this._destroyed) {
+      throw new DuskError("disconnected", "DuskWallet has been destroyed", {
+        code: ERROR_CODES.DISCONNECTED,
+      });
+    }
 
     return this._nodePublicBalance(account);
   }
@@ -1053,6 +1058,11 @@ export class DuskWallet {
         const dErr = toDuskError(err);
         if (dErr.reason !== "unsupported") throw dErr;
       }
+    }
+    if (this._destroyed) {
+      throw new DuskError("disconnected", "DuskWallet has been destroyed", {
+        code: ERROR_CODES.DISCONNECTED,
+      });
     }
 
     return this._nodeGasPrice(params);
@@ -1167,7 +1177,17 @@ export class DuskWallet {
       return (await this.estimateGas(p)) as T;
     }
     if (cleanMethod === "dusk_sendTransaction") {
-      return (await this._dispatchSendTransaction(params, expected)) as T;
+      let wireParams = params;
+      let mergedExpected = expected;
+      if (params && typeof params === "object" && !Array.isArray(params) && "expected" in params) {
+        const { expected: paramExpected, ...rest } = params as Record<string, unknown>;
+        wireParams = rest;
+        const normParam = normalizeExpectedContext(paramExpected as ExpectedContext | undefined);
+        const normArg = normalizeExpectedContext(expected);
+        mergedExpected =
+          normParam || normArg ? Object.freeze({ ...(normParam ?? {}), ...(normArg ?? {}) }) : undefined;
+      }
+      return (await this._dispatchSendTransaction(wireParams, mergedExpected)) as T;
     }
     if (PINNABLE_RPC_METHODS.has(cleanMethod)) {
       return await this._sendPinned<T>(cleanMethod, params, expected);
@@ -1386,12 +1406,36 @@ export class DuskWallet {
   }
 
   private _classifySendError(err: unknown, dispatched: boolean): DuskError {
+    const uncertainty = inspectOutcomeUncertainty(err);
     const dErr = toDuskError(err);
     const data =
       dErr.data && typeof dErr.data === "object" && !Array.isArray(dErr.data)
         ? (dErr.data as Record<string, unknown>)
         : null;
-    const hash = typeof data?.hash === "string" && data.hash.trim() ? data.hash.trim() : undefined;
+    const hash =
+      uncertainty.hash ??
+      (typeof data?.hash === "string" && data.hash.trim() ? data.hash.trim() : undefined);
+
+    if (uncertainty.uncertain || dErr.submission === "unknown" || dErr.reason === "outcome_unknown") {
+      const mergedData: Record<string, unknown> = {
+        ...(data ?? {}),
+        ...(uncertainty.data ?? {}),
+        reason: "outcome_unknown",
+        sent: "unknown",
+        ...(hash ? { hash } : {}),
+      };
+      const message =
+        uncertainty.message ??
+        (dErr.reason === "outcome_unknown"
+          ? dErr.message
+          : "Could not confirm whether this transaction was sent. Check your wallet activity before trying again.");
+      return new DuskError("outcome_unknown", message, {
+        code: ERROR_CODES.DISCONNECTED,
+        data: mergedData,
+        submission: "unknown",
+        cause: dErr,
+      });
+    }
 
     if (!dispatched) {
       return dErr.submission === "not_sent"
@@ -1404,26 +1448,24 @@ export class DuskWallet {
           });
     }
 
-    const definitelyUnknown = dErr.reason === "outcome_unknown" || data?.sent === "unknown";
     const provenNotSent =
-      !definitelyUnknown &&
-      (data?.sent === false ||
-        dErr.submission === "not_sent" ||
-        dErr.reason === "user_rejected" ||
-        dErr.reason === "unauthorized" ||
-        dErr.reason === "unsupported" ||
-        dErr.reason === "invalid_params" ||
-        dErr.reason === "request_pending" ||
-        dErr.reason === "context_changed" ||
-        dErr.reason === "popup_blocked" ||
-        dErr.reason === "popup_blocked_cancelled" ||
-        dErr.reason === "not_installed" ||
-        dErr.code === ERROR_CODES.USER_REJECTED ||
-        dErr.code === ERROR_CODES.UNAUTHORIZED ||
-        dErr.code === ERROR_CODES.UNSUPPORTED ||
-        dErr.code === ERROR_CODES.METHOD_NOT_FOUND ||
-        dErr.code === ERROR_CODES.INVALID_PARAMS ||
-        dErr.code === ERROR_CODES.REQUEST_PENDING);
+      data?.sent === false ||
+      dErr.submission === "not_sent" ||
+      dErr.reason === "user_rejected" ||
+      dErr.reason === "unauthorized" ||
+      dErr.reason === "unsupported" ||
+      dErr.reason === "invalid_params" ||
+      dErr.reason === "request_pending" ||
+      dErr.reason === "context_changed" ||
+      dErr.reason === "popup_blocked" ||
+      dErr.reason === "popup_blocked_cancelled" ||
+      dErr.reason === "not_installed" ||
+      dErr.code === ERROR_CODES.USER_REJECTED ||
+      dErr.code === ERROR_CODES.UNAUTHORIZED ||
+      dErr.code === ERROR_CODES.UNSUPPORTED ||
+      dErr.code === ERROR_CODES.METHOD_NOT_FOUND ||
+      dErr.code === ERROR_CODES.INVALID_PARAMS ||
+      dErr.code === ERROR_CODES.REQUEST_PENDING;
 
     if (provenNotSent) {
       return dErr.submission === "not_sent"
@@ -1442,16 +1484,16 @@ export class DuskWallet {
       sent: "unknown",
       ...(hash ? { hash } : {}),
     };
-    const message =
-      dErr.reason === "outcome_unknown"
-        ? dErr.message
-        : "Could not confirm whether this transaction was sent. Check your wallet activity before trying again.";
-    return new DuskError("outcome_unknown", message, {
-      code: ERROR_CODES.DISCONNECTED,
-      data: mergedData,
-      submission: "unknown",
-      cause: dErr,
-    });
+    return new DuskError(
+      "outcome_unknown",
+      "Could not confirm whether this transaction was sent. Check your wallet activity before trying again.",
+      {
+        code: ERROR_CODES.DISCONNECTED,
+        data: mergedData,
+        submission: "unknown",
+        cause: dErr,
+      }
+    );
   }
 
   private async _dispatchSendTransaction(
@@ -1498,10 +1540,18 @@ export class DuskWallet {
         }
       );
     }
-    const nonce = res?.nonce !== undefined && res?.nonce !== null ? String(res.nonce) : undefined;
-    const nullifiers = Array.isArray(res?.nullifiers)
-      ? Object.freeze(res.nullifiers.map(String))
-      : undefined;
+    // Never let malformed optional metadata discard a valid completed transaction hash.
+    const nonce =
+      typeof res.nonce === "string" || typeof res.nonce === "number" || typeof res.nonce === "bigint"
+        ? String(res.nonce)
+        : undefined;
+    let nullifiers: readonly string[] | undefined;
+    if (Array.isArray(res.nullifiers)) {
+      const valid = res.nullifiers.filter((item): item is string => typeof item === "string");
+      if (valid.length === res.nullifiers.length) {
+        nullifiers = Object.freeze(valid);
+      }
+    }
     return Object.freeze({
       hash,
       ...(nonce !== undefined ? { nonce } : {}),

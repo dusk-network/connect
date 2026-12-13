@@ -83,6 +83,51 @@ describe("errors", () => {
     cyclic.cause = cyclic;
     expect(isDuskError(cyclic)).toBe(false);
     expect(toDuskError(cyclic).reason).toBe("internal");
+
+    // Outcome uncertainty ALWAYS takes precedence over conflicting rejection/unauthorized codes
+    // and never leaks misleading "User rejected" wording:
+    const HASH = "cc".repeat(32);
+    const outerUncertainNestedReject = {
+      code: 4900,
+      message: "Broadcast status unknown",
+      data: { reason: "outcome_unknown", sent: "unknown", hash: HASH },
+      cause: new DuskError("user_rejected", "User rejected", { code: 4001 }),
+    };
+    const normOuter = toDuskError(outerUncertainNestedReject);
+    expect(normOuter.reason).toBe("outcome_unknown");
+    expect(normOuter.submission).toBe("unknown");
+    expect((normOuter.data as { hash?: string })?.hash).toBe(HASH);
+
+    const wrappedUnder4100 = {
+      code: 4100,
+      message: "Unauthorized",
+      data: { detail: "unrelated" },
+      cause: { code: -32603, message: "Lost after handoff", data: { sent: "unknown", hash: HASH } },
+    };
+    const norm4100 = toDuskError(wrappedUnder4100);
+    expect(norm4100.reason).toBe("outcome_unknown");
+    expect(norm4100.submission).toBe("unknown");
+    expect((norm4100.data as { hash?: string })?.hash).toBe(HASH);
+
+    const conflictingSub = new DuskError("unauthorized", "Site not authorized", {
+      code: 4100,
+      submission: "unknown",
+    });
+    const normSub = toDuskError(conflictingSub);
+    expect(normSub.reason).toBe("outcome_unknown");
+    expect(normSub.submission).toBe("unknown");
+    expect(normSub.message).not.toMatch(/not authorized/i);
+
+    const rejectWithUnknown = {
+      code: 4001,
+      message: "User rejected the request",
+      data: { sent: "unknown", hash: HASH },
+    };
+    const normRej = toDuskError(rejectWithUnknown);
+    expect(normRej.reason).toBe("outcome_unknown");
+    expect(normRej.submission).toBe("unknown");
+    expect(normRej.message).not.toMatch(/rejected/i);
+    expect((normRej.data as { hash?: string })?.hash).toBe(HASH);
   });
 
   it("toDuskError normalizes plain objects and preserves cause", () => {

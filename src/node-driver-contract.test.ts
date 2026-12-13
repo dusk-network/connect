@@ -308,7 +308,7 @@ describe("node, driver cache, and contract/app architecture", () => {
     await Promise.resolve();
     w1.selectProvider("prov-b");
     releaseDriver(baseDriver);
-    await expect(pSwitch).rejects.toMatchObject({ reason: "provider_changed" });
+    await expect(pSwitch).rejects.toMatchObject({ reason: "provider_changed", submission: "not_sent" });
     expect(provA.calls.filter((c) => c.method === "dusk_sendTransaction")).toHaveLength(0);
     expect(provB.calls.filter((c) => c.method === "dusk_sendTransaction")).toHaveLength(0);
 
@@ -318,7 +318,7 @@ describe("node, driver cache, and contract/app architecture", () => {
     provB.setState({ isAuthorized: false, profiles: [] });
     provB.emit("disconnect");
     releaseDriver(baseDriver);
-    await expect(pDisc).rejects.toMatchObject({ reason: "session_changed" });
+    await expect(pDisc).rejects.toMatchObject({ reason: "session_changed", submission: "not_sent" });
     expect(provB.calls.filter((c) => c.method === "dusk_sendTransaction")).toHaveLength(0);
 
     // 3. Account or chain changes during prepare() -> never dispatches.
@@ -329,7 +329,7 @@ describe("node, driver cache, and contract/app architecture", () => {
     provB.setState({ isAuthorized: true, chainId: "dusk:2", node: net, profiles: [profileB] });
     provB.emit("profilesChanged", [profileB]);
     releaseDriver(baseDriver);
-    await expect(pAcct).rejects.toMatchObject({ reason: "context_changed" });
+    await expect(pAcct).rejects.toMatchObject({ reason: "context_changed", submission: "not_sent" });
     expect(provB.calls.filter((c) => c.method === "dusk_sendTransaction")).toHaveLength(0);
 
     const pChain = c1.write("ping");
@@ -342,7 +342,7 @@ describe("node, driver cache, and contract/app architecture", () => {
     });
     provB.emit("chainChanged", "dusk:1");
     releaseDriver(baseDriver);
-    await expect(pChain).rejects.toMatchObject({ reason: "context_changed" });
+    await expect(pChain).rejects.toMatchObject({ reason: "context_changed", submission: "not_sent" });
     expect(provB.calls.filter((c) => c.method === "dusk_sendTransaction")).toHaveLength(0);
 
     // 3b. Continuity checks after ensureChain() catch provider switch, disconnect, and account switch!

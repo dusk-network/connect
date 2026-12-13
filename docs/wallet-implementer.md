@@ -45,7 +45,7 @@ The snippets below use `crypto.randomUUID()` in a secure context or on localhost
 
 The announced provider should expose:
 
-- `request({ method, params })`
+- `request({ method, params, expected? })`
 - `on(eventName, handler)`
 - `once(eventName, handler)`
 - `off(eventName, handler)`
@@ -98,8 +98,17 @@ permissions, errors, and limits. Wallets should expose these v0.1 methods:
 - `dusk_sendTransaction`
 - `dusk_watchAsset`
 - `dusk_signMessage`
+- `dusk_signTypedData`
 - `dusk_signAuth`
 - `dusk_disconnect`
+
+### Context Pinning & Send Error Metadata
+
+For signing and transaction methods (`dusk_sendTransaction`, `dusk_signMessage`, `dusk_signTypedData`, `dusk_signAuth`), `@dusk/connect` passes an optional `expected?: { chainId?: string; account?: string }` envelope field on `request(...)`. Wallets should reject mismatches before signing with code `4900` and `data: { reason: "context_changed", sent: false }`.
+
+For `dusk_sendTransaction` failures, `@dusk/connect` fails closed to `outcome_unknown` unless the error proves nothing was broadcast:
+- Attach `data: { sent: false, ... }` when a failure is guaranteed pre-broadcast (e.g., validation, context mismatch, lock/disconnect before dispatch).
+- Attach `data: { reason: "outcome_unknown", sent: "unknown", hash? }` (code `4900`) whenever broadcast may have succeeded after signing.
 
 ## Event Semantics
 
@@ -203,7 +212,7 @@ const provider = {
     };
     events.on(eventName, wrapped);
   },
-  async request({ method, params }) {
+  async request({ method, params, expected }) {
     switch (method) {
       case "dusk_getCapabilities":
         return {
