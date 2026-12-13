@@ -154,6 +154,17 @@ describe("errors", () => {
       expect(normShadow.reason).toBe("outcome_unknown");
       expect(normShadow.submission).toBe("unknown");
       expect((normShadow.data as { hash?: string })?.hash).toBe(HASH);
+
+      // Even when the inner uncertain hop has NO hash, an unrelated outer 4100 data.hash is NEVER adopted:
+      const noInnerHash = {
+        code: 4100,
+        message: "Unauthorized",
+        data: { hash: outerHash },
+        cause: { code: -32603, message: "Lost after handoff", data: { sent: "unknown" } },
+      };
+      const normNoHash = toDuskError(noInnerHash);
+      expect(normNoHash.reason).toBe("outcome_unknown");
+      expect((normNoHash.data as { hash?: string })?.hash).toBeUndefined();
     }
 
     // rpcError and plain objects with conflicting 4001/4100 or missing code NEVER leak rejection wording:
@@ -263,6 +274,10 @@ describe("values & codecs", () => {
       account: "acct0",
     });
     expect(() => normalizeExpectedContext({ chainId: "bad" })).toThrow(DuskError);
+    for (const falsyBad of [null, false, 0, ""] as unknown[]) {
+      expect(() => normalizeExpectedContext(falsyBad as never)).toThrow(DuskError);
+    }
+    expect(normalizeExpectedContext(undefined)).toBeUndefined();
   });
 
   it("normalizes transaction params once and strips expected before wire dispatch", () => {

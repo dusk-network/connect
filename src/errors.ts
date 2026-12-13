@@ -172,7 +172,6 @@ export function inspectOutcomeUncertainty(err: unknown): {
   let uncertain = false;
   let uncertainError: DuskError | undefined;
   let uncertainHash: string | undefined;
-  let fallbackHash: string | undefined;
   let uncertainData: Record<string, unknown> | undefined;
   let uncertainMessage: string | undefined;
 
@@ -181,7 +180,6 @@ export function inspectOutcomeUncertainty(err: unknown): {
     if (cur instanceof DuskError) {
       const data = asPlainData(cur.data);
       const hopHash = typeof data?.hash === "string" && data.hash.trim() ? data.hash.trim() : undefined;
-      if (!fallbackHash && hopHash) fallbackHash = hopHash;
       if (
         cur.submission === "unknown" ||
         cur.reason === "outcome_unknown" ||
@@ -211,7 +209,6 @@ export function inspectOutcomeUncertainty(err: unknown): {
       const rec = cur as Record<string, unknown>;
       const data = asPlainData(rec.data);
       const hopHash = typeof data?.hash === "string" && data.hash.trim() ? data.hash.trim() : undefined;
-      if (!fallbackHash && hopHash) fallbackHash = hopHash;
       const recCode = typeof rec.code === "number" && Number.isFinite(rec.code) ? rec.code : undefined;
       // Recognize cross-package/structural DuskError uncertainty as well as wire data markers.
       if (
@@ -236,11 +233,10 @@ export function inspectOutcomeUncertainty(err: unknown): {
     }
   }
 
-  const hash = uncertainHash ?? fallbackHash;
   return {
     uncertain,
     ...(uncertainError ? { error: uncertainError } : {}),
-    ...(hash ? { hash } : {}),
+    ...(uncertainHash ? { hash: uncertainHash } : {}),
     ...(uncertainData ? { data: uncertainData } : {}),
     ...(uncertainMessage ? { message: uncertainMessage } : {}),
   };

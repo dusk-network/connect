@@ -457,10 +457,14 @@ describe("node, driver cache, and contract/app architecture", () => {
       reason: "user_rejected",
       submission: "not_sent",
     });
-    await expect(cSwitchFail.write("ping", undefined, { expected: { chainId: "invalid" } })).rejects.toMatchObject({
-      reason: "invalid_params",
-      submission: "not_sent",
-    });
+    for (const badExpected of [{ chainId: "invalid" }, null, false, 0, ""] as unknown[]) {
+      await expect(
+        cSwitchFail.write("ping", undefined, { expected: badExpected as never })
+      ).rejects.toMatchObject({
+        reason: "invalid_params",
+        submission: "not_sent",
+      });
+    }
     await expect(cSwitchFail.write("ping")).rejects.toMatchObject({
       reason: "internal",
       submission: "not_sent",

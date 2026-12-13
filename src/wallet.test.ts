@@ -1605,15 +1605,24 @@ describe("DuskWallet Parnas 0.5.0 session, multi-transport, and bug regressions"
         { chainId: "dusk:2" }
       )
     ).rejects.toSatisfy((e: unknown) => isDuskError(e, "invalid_params") && e.submission === "not_sent");
-    await expect(
-      wReqExp.request("dusk_sendTransaction", {
-        kind: "transfer",
-        privacy: "public",
-        to: ACCT_1,
-        amount: "1",
-        expected: { chainId: "invalid-chain" },
-      })
-    ).rejects.toSatisfy((e: unknown) => isDuskError(e, "invalid_params") && e.submission === "not_sent");
+    for (const badExpected of [{ chainId: "invalid-chain" }, null, false, 0, ""] as unknown[]) {
+      await expect(
+        wReqExp.request("dusk_sendTransaction", {
+          kind: "transfer",
+          privacy: "public",
+          to: ACCT_1,
+          amount: "1",
+          expected: badExpected,
+        })
+      ).rejects.toSatisfy((e: unknown) => isDuskError(e, "invalid_params") && e.submission === "not_sent");
+      await expect(
+        wReqExp.request(
+          "dusk_sendTransaction",
+          { kind: "transfer", privacy: "public", to: ACCT_1, amount: "1" },
+          badExpected as never
+        )
+      ).rejects.toSatisfy((e: unknown) => isDuskError(e, "invalid_params") && e.submission === "not_sent");
+    }
     expect(extReqExp.calls).toHaveLength(0);
     await wReqExp.request("dusk_sendTransaction", {
       kind: "transfer",

@@ -324,8 +324,8 @@ export function normalizeNetwork(input: {
 
 /** Normalize and validate an optional {@link ExpectedContext}. */
 export function normalizeExpectedContext(raw: ExpectedContext | undefined): ExpectedContext | undefined {
-  if (!raw) return undefined;
-  if (typeof raw !== "object" || Array.isArray(raw)) {
+  if (raw === undefined) return undefined;
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
     throw new DuskError("invalid_params", "expected must be an object with optional chainId and account", {
       code: ERROR_CODES.INVALID_PARAMS,
     });
