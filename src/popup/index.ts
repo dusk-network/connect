@@ -15,6 +15,19 @@ export {
   toPlainJson,
   encodePopupEnvelope,
   parsePopupEnvelope,
+  type PopupMessageType,
+  type PopupExpectedContext,
+  type PopupWalletStateHint,
+  type PopupWireError,
+  type PopupReadyMessage,
+  type PopupReqMessage,
+  type PopupResMessage,
+  type PopupPingMessage,
+  type PopupPongMessage,
+  type PopupCloseMessage,
+  type PopupEnvelope,
+  type ParsePopupEnvelopeResult,
+  type PopupOriginPolicyOptions,
 } from "./protocol.js";
 
 export {
@@ -24,6 +37,9 @@ export {
   isWebPopupProvider,
   createWebPopupProvider,
   createWebPopupProviderDetail,
+  type PopupBlockedContext,
+  type PrepareFromGestureOptions,
+  type WebPopupProviderOptions,
+  type DuskWebPopupProvider,
+  type DuskWebPopupProviderDetail,
 } from "./provider.js";
-export type * from "./protocol.js";
-export type * from "./provider.js";

@@ -851,7 +851,7 @@ export function createWebPopupProvider(options: WebPopupProviderOptions): DuskWe
       active.popup.postMessage(encoded, walletOrigin);
       return (await reqDeferred.promise) as T;
     } catch (err) {
-      let error: Error = err instanceof Error ? err : new Error(String(err));
+      let error: Error = err instanceof Error ? err : toDuskError(err);
       if (!pending.dispatched && !inspectOutcomeUncertainty(error).uncertain) {
         const dErr = toDuskError(error);
         const existingData = isPlainObject(dErr.data) ? dErr.data : undefined;

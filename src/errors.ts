@@ -91,7 +91,7 @@ const DATA_REASON_MAP: Readonly<Record<string, DuskErrorReason>> = Object.freeze
 function inferReason(code: number | undefined, data: unknown, fallback: DuskErrorReason): DuskErrorReason {
   const rec = plainRecord(data);
   if (rec?.sent === "unknown") return "outcome_unknown";
-  if (typeof rec?.reason === "string") {
+  if (typeof rec?.reason === "string" && Object.hasOwn(DATA_REASON_MAP, rec.reason)) {
     const mapped = DATA_REASON_MAP[rec.reason];
     if (mapped) return mapped;
   }
@@ -278,12 +278,20 @@ export function toDuskError(err: unknown, fallbackReason: DuskErrorReason = "int
     }
   }
 
+  let fallbackMessage = "Unknown Dusk wallet error";
+  if (err != null) {
+    try {
+      fallbackMessage = String(err);
+    } catch {
+      // Null-prototype objects have no toString/valueOf
+    }
+  }
   const message =
     err instanceof Error
       ? err.message
       : typeof record?.message === "string" && record.message.trim()
         ? record.message
-        : String(err ?? "Unknown Dusk wallet error");
+        : fallbackMessage;
   return new DuskError(inferReason(code, data, fallbackReason), message, {
     ...(code !== undefined ? { code } : {}),
     data,
