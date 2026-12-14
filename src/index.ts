@@ -39,30 +39,9 @@ export {
 } from "./errors.js";
 
 // Node, WASM data-driver & Contract/App
-export {
-  createDuskNodeClient,
-  type DuskNodeClient,
-  type ContractCallOptions,
-  type NodeQueryOptions,
-} from "./node.js";
-export {
-  loadWasmDataDriver,
-  fetchWasmDataDriver,
-  createDriverCache,
-  encodeDriverJson,
-  type DuskDataDriver,
-  type DuskDriverCache,
-} from "./driver.js";
-export {
-  createDuskContract,
-  createDuskApp,
-  type DuskContract,
-  type CreateDuskContractOptions,
-  type ContractWriteOptions,
-  type DuskContractPreset,
-  type CreateDuskAppOptions,
-  type DuskApp,
-} from "./contract.js";
+export * from "./node.js";
+export * from "./driver.js";
+export * from "./contract.js";
 
 // Canonical values & codecs
 export {
@@ -84,46 +63,4 @@ export {
   formatLuxShort,
 } from "./values.js";
 
-// Core types
-export type {
-  ChainId,
-  AccountId,
-  Address,
-  ContractId,
-  TxHash,
-  LuxString,
-  ByteLike,
-  DuskProviderTransport,
-  DuskProviderInfo,
-  DuskNetwork,
-  DuskProfile,
-  DuskNodePayload,
-  ExpectedContext,
-  DuskSession,
-  DuskProviderCapabilities,
-  DuskWalletState,
-  DuskRpcRequest,
-  DuskProvider,
-  DuskProviderDetail,
-  ConnectOptions,
-  ShieldedAddressResult,
-  SwitchChainParams,
-  PublicBalanceResult,
-  GasPriceStats,
-  TxGas,
-  ContractCallDisplay,
-  SendTransactionParams,
-  TxResult,
-  SignMessageParams,
-  SignMessageResult,
-  SignTypedDataParams,
-  SignTypedDataResult,
-  SignAuthParams,
-  SignAuthResult,
-  WatchAssetParams,
-  OpenPaymentLinkParams,
-  TxExecutedEvent,
-  WaitForTxOptions,
-  TxReceipt,
-  TxHandle,
-} from "./types.js";
+export type * from "./types.js";

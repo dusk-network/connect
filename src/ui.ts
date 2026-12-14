@@ -5,14 +5,5 @@ export {
   type DuskWalletInstallTarget,
 } from "./ui/modal.js";
 
-export {
-  DUSK_CONNECT_BUTTON_TAG,
-  DuskConnectButtonElement,
-  defineDuskConnectButton,
-} from "./ui/connect-button.js";
-
-export {
-  createDuskConnectKit,
-  type DuskConnectKit,
-  type DuskConnectKitOptions,
-} from "./ui/appkit.js";
+export * from "./ui/connect-button.js";
+export * from "./ui/appkit.js";

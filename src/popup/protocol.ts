@@ -105,9 +105,12 @@ export type PopupEnvelope =
   | PopupPongMessage
   | PopupCloseMessage;
 
+/** Stable parser categories. Method errors follow envelope and request ID validation. */
+export type PopupParseFailure = "invalid_envelope" | "invalid_method_type" | "unsupported_method";
+
 export type ParsePopupEnvelopeResult =
   | { ok: true; msg: PopupEnvelope }
-  | { ok: false; reason: string };
+  | { ok: false; reasonCode: PopupParseFailure; reason: string };
 
 export type PopupOriginPolicyOptions = {
   selfOrigin?: string;
@@ -162,6 +165,12 @@ export function isAllowedPopupOrigin(
     opts.allowLocalHttp === true &&
     LOCAL_HTTP_HOSTS.has(parsed.hostname)
   );
+}
+
+/** Wallet-side check for the opener's MessageEvent.origin. Also check event.source against window.opener. */
+export function isAllowedOpenerOrigin(origin: unknown, selfOrigin: string, allowLocalHttp = false): origin is string {
+  return isAllowedPopupOrigin(selfOrigin, { allowLocalHttp }) &&
+    isAllowedPopupOrigin(origin, { selfOrigin, allowLocalHttp });
 }
 
 /** Validate and normalize the standalone web wallet's isolated connect document URL (e.g. `/connect.html`). */
@@ -243,7 +252,9 @@ export function encodePopupEnvelope(msg: PopupEnvelope): string {
   return json;
 }
 
-const fail = (reason: string): ParsePopupEnvelopeResult => ({ ok: false, reason });
+function fail(reason: string, reasonCode: PopupParseFailure = "invalid_envelope"): ParsePopupEnvelopeResult {
+  return { ok: false, reasonCode, reason };
+}
 
 /** Parse and strictly validate an incoming `postMessage` JSON string payload. */
 export function parsePopupEnvelope(raw: unknown): ParsePopupEnvelopeResult {
@@ -303,10 +314,11 @@ export function parsePopupEnvelope(raw: unknown): ParsePopupEnvelopeResult {
   }
 
   if (clean.type === "REQ") {
-    if (typeof clean.method !== "string" || !POPUP_INTERACTIVE_METHODS.has(clean.method)) {
-      // Sanitized objects have no prototype, so String(clean.method) would throw on them.
-      const shown = typeof clean.method === "string" ? clean.method : typeof clean.method;
-      return fail(`Disallowed or unknown REQ.method: ${shown}`);
+    if (typeof clean.method !== "string") {
+      return fail(`Disallowed or unknown REQ.method: ${typeof clean.method}`, "invalid_method_type");
+    }
+    if (!POPUP_INTERACTIVE_METHODS.has(clean.method)) {
+      return fail(`Disallowed or unknown REQ.method: ${clean.method}`, "unsupported_method");
     }
     if (clean.expected !== undefined) {
       if (!isPlainRecord(clean.expected)) return fail("Invalid REQ.expected");

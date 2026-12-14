@@ -42,6 +42,8 @@ export type CreateDuskContractOptions = {
   contractId: ByteLike;
   driver?: DuskDataDriver;
   driverUrl?: string;
+  /** Trusted SHA-256 digest of the fetched WASM data-driver (64 hex digits). */
+  driverSha256?: string;
   driverCache?: DuskDriverCache;
   node?: DuskNodeClient;
   wallet?: DuskWallet;
@@ -66,13 +68,7 @@ export type DuskContract = Readonly<{
 }>;
 
 /** Preset contract definition for {@link createDuskApp}. */
-export type DuskContractPreset = Readonly<{
-  contractId: ByteLike;
-  driver?: DuskDataDriver;
-  driverUrl?: string;
-  chain?: SwitchChainParams;
-  defaultWrite?: Omit<ContractWriteOptions, "chain" | "expected" | "autoConnect">;
-}>;
+export type DuskContractPreset = Readonly<Omit<CreateDuskContractOptions, "driverCache" | "node" | "wallet" | "fetch">>;
 
 /** Options for {@link createDuskApp}. */
 export type CreateDuskAppOptions<
@@ -92,11 +88,7 @@ export type DuskApp<
   readonly node: DuskNodeClient;
   readonly wallet: DuskWallet;
   readonly drivers: DuskDriverCache;
-  contract(
-    target:
-      | keyof TContracts
-      | (Omit<CreateDuskContractOptions, "node" | "wallet" | "driverCache" | "fetch">)
-  ): DuskContract;
+  contract(target: keyof TContracts | DuskContractPreset): DuskContract;
   preloadDrivers(): Promise<void>;
   destroy(): void;
 }>;
@@ -107,11 +99,18 @@ export function createDuskContract(opts: CreateDuskContractOptions): DuskContrac
   if (!opts.driver && !opts.driverUrl) {
     throw new TypeError("createDuskContract requires either `driver` or `driverUrl`");
   }
+  if (opts.driver && opts.driverSha256 !== undefined) {
+    throw new TypeError("driverSha256 cannot be combined with a preloaded driver");
+  }
   const cache = opts.driverCache ?? createDriverCache();
   const fetchOpt = opts.fetch ? { fetch: opts.fetch } : undefined;
+  const driverOpts =
+    opts.fetch || opts.driverSha256 !== undefined
+      ? { ...fetchOpt, ...(opts.driverSha256 !== undefined ? { sha256: opts.driverSha256 } : {}) }
+      : undefined;
 
   const loadDriver = (): Promise<DuskDataDriver> =>
-    opts.driver ? Promise.resolve(opts.driver) : cache.get(opts.driverUrl!, fetchOpt);
+    opts.driver ? Promise.resolve(opts.driver) : cache.get(opts.driverUrl!, driverOpts);
 
   const encode = async (fnName: string, args?: unknown): Promise<Uint8Array> => {
     const driver = await loadDriver();
@@ -301,11 +300,22 @@ export function createDuskApp<
   };
 
   const preloadDrivers = async (): Promise<void> => {
-    const urls = new Set<string>();
+    const targets = new Map<string, { url: string; sha256?: string }>();
     for (const def of Object.values(presets)) {
-      if (def.driverUrl) urls.add(def.driverUrl);
+      if (!def.driverUrl) continue;
+      const key = JSON.stringify([def.driverUrl, def.driverSha256 ?? null]);
+      if (!targets.has(key)) {
+        targets.set(key, {
+          url: def.driverUrl,
+          ...(def.driverSha256 !== undefined ? { sha256: def.driverSha256 } : {}),
+        });
+      }
     }
-    await Promise.all([...urls].map((url) => drivers.get(url, fetchOpt)));
+    await Promise.all(
+      [...targets.values()].map(({ url, sha256 }) =>
+        drivers.get(url, { ...fetchOpt, ...(sha256 !== undefined ? { sha256 } : {}) })
+      )
+    );
   };
 
   const destroy = (): void => {

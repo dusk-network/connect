@@ -73,28 +73,16 @@ export function chooseProvider(
   entries: readonly RegisteredProvider[],
   saved: StoredPreference | null
 ): ProviderChoice {
-  if (saved) {
-    if (saved.rdns) {
-      const byRdns = entries.filter((e) => e.info.rdns === saved.rdns);
-      if (byRdns.length === 1) return { kind: "matched", entry: byRdns[0]! };
-      if (byRdns.length > 1) return { kind: "ambiguous" };
-      return { kind: "missing" };
-    }
-    if (saved.uuid) {
-      const byUuid = entries.find((e) => e.info.uuid === saved.uuid);
-      return byUuid ? { kind: "matched", entry: byUuid } : { kind: "missing" };
-    }
+  let matching = entries;
+  if (saved?.rdns) matching = entries.filter(e => e.info.rdns === saved.rdns);
+  else if (saved?.uuid) matching = entries.filter(e => e.info.uuid === saved.uuid);
+  else {
+    const discovered = entries.filter(e => e.source === "discovered");
+    if (discovered.length) matching = discovered;
   }
-
-  if (entries.length === 0) return { kind: "none" };
-
-  const discovered = entries.filter((e) => e.source === "discovered");
-  if (discovered.length === 1) return { kind: "matched", entry: discovered[0]! };
-  if (discovered.length > 1) return { kind: "ambiguous" };
-
-  const configured = entries.filter((e) => e.source === "configured");
-  if (configured.length === 1) return { kind: "matched", entry: configured[0]! };
-  return configured.length > 1 ? { kind: "ambiguous" } : { kind: "none" };
+  if (matching.length === 1) return { kind: "matched", entry: matching[0]! };
+  if (matching.length > 1) return { kind: "ambiguous" };
+  return { kind: saved?.rdns || saved?.uuid ? "missing" : "none" };
 }
 
 const TRANSPORT_ORDER: Readonly<Record<string, number>> = Object.freeze({

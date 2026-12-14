@@ -1,3 +1,4 @@
+import vm from "node:vm";
 import { describe, expect, it } from "vitest";
 import { DuskError, ERROR_CODES, isDuskError, rpcError, toDuskError } from "./errors.js";
 import {
@@ -26,30 +27,23 @@ import { SAMPLE_ACCOUNT_HEX } from "./test/fixture.js";
 
 describe("errors", () => {
   it("classifies wire error codes and data.reason into a single semantic DuskError", () => {
-    expect(rpcError(ERROR_CODES.USER_REJECTED, "denied").reason).toBe("user_rejected");
-    expect(rpcError(ERROR_CODES.UNAUTHORIZED, "unauth").reason).toBe("unauthorized");
-    expect(rpcError(ERROR_CODES.UNSUPPORTED, "nope").reason).toBe("unsupported");
-    expect(rpcError(ERROR_CODES.REQUEST_PENDING, "busy").reason).toBe("request_pending");
-    expect(rpcError(ERROR_CODES.INVALID_PARAMS, "bad").reason).toBe("invalid_params");
-    expect(rpcError(ERROR_CODES.DISCONNECTED, "gone").reason).toBe("disconnected");
-    expect(
-      rpcError(ERROR_CODES.DISCONNECTED, "uncertain", { reason: "outcome_unknown" }).reason
-    ).toBe("outcome_unknown");
-    expect(
-      rpcError(ERROR_CODES.DISCONNECTED, "changed", { reason: "context_changed" }).reason
-    ).toBe("context_changed");
-    expect(
-      rpcError(ERROR_CODES.DISCONNECTED, "blocked", { reason: "popup_blocked" }).reason
-    ).toBe("popup_blocked");
-    expect(
-      rpcError(ERROR_CODES.DISCONNECTED, "timed out", { reason: "request_timeout" }).reason
-    ).toBe("timeout");
-    expect(
-      rpcError(ERROR_CODES.USER_REJECTED, "cancelled", { reason: "popup_blocked_cancelled" }).reason
-    ).toBe("popup_blocked_cancelled");
-    expect(
-      rpcError(ERROR_CODES.INTERNAL, "connection lost", { sent: "unknown", hash: "aa".repeat(32) }).reason
-    ).toBe("outcome_unknown");
+    for (const [code, reason] of [
+      [ERROR_CODES.USER_REJECTED, "user_rejected"],
+      [ERROR_CODES.UNAUTHORIZED, "unauthorized"],
+      [ERROR_CODES.UNSUPPORTED, "unsupported"],
+      [ERROR_CODES.METHOD_NOT_FOUND, "unsupported"],
+      [ERROR_CODES.REQUEST_PENDING, "request_pending"],
+      [ERROR_CODES.INVALID_PARAMS, "invalid_params"],
+      [ERROR_CODES.DISCONNECTED, "disconnected"],
+      [ERROR_CODES.CHAIN_DISCONNECTED, "disconnected"],
+    ] as const) {
+      expect(rpcError(code, "failed").reason).toBe(reason);
+    }
+    for (const reason of ["outcome_unknown", "context_changed", "popup_blocked", "popup_blocked_cancelled", "request_timeout"]) {
+      const code = reason === "popup_blocked_cancelled" ? 4001 : 4900;
+      expect(rpcError(code, "failed", { reason }).reason).toBe(reason === "request_timeout" ? "timeout" : reason);
+    }
+    expect(rpcError(-32603, "lost", { sent: "unknown", hash: "aa".repeat(32) }).reason).toBe("outcome_unknown");
   });
 
   it("isDuskError is a strict guard while toDuskError unwraps cause chains up to 4 hops and guards cycles", () => {
@@ -83,103 +77,40 @@ describe("errors", () => {
     cyclic.cause = cyclic;
     expect(isDuskError(cyclic)).toBe(false);
     expect(toDuskError(cyclic).reason).toBe("internal");
+  });
 
-    // Outcome uncertainty ALWAYS takes precedence over conflicting rejection/unauthorized codes
-    // and never leaks misleading "User rejected" wording:
-    const HASH = "cc".repeat(32);
-    const outerUncertainNestedReject = {
-      code: 4900,
-      message: "Broadcast status unknown",
-      data: { reason: "outcome_unknown", sent: "unknown", hash: HASH },
-      cause: new DuskError("user_rejected", "User rejected", { code: 4001 }),
+  it("prioritizes uncertain hops over misleading wrapper messages and unrelated hashes", () => {
+    const hash = "cc".repeat(32);
+    const data = { sent: "unknown", hash };
+    const cause = { code: -32603, message: "Lost after handoff", data };
+    const denied = { code: 4100, message: "Unauthorized" };
+    const rejected = new DuskError("user_rejected", "User rejected", { code: 4001 });
+    const check = (raw: unknown, expectedHash?: string) => {
+      const error = toDuskError(raw);
+      expect(error.reason).toBe("outcome_unknown");
+      expect(error.submission).toBe("unknown");
+      expect(error.code).toBe(4900);
+      expect(error.message).not.toMatch(/rejected|not authorized|unauthorized/i);
+      expect((error.data as { hash?: string })?.hash).toBe(expectedHash);
     };
-    const normOuter = toDuskError(outerUncertainNestedReject);
-    expect(normOuter.reason).toBe("outcome_unknown");
-    expect(normOuter.submission).toBe("unknown");
-    expect((normOuter.data as { hash?: string })?.hash).toBe(HASH);
-
-    const wrappedUnder4100 = {
-      code: 4100,
-      message: "Unauthorized",
-      data: { detail: "unrelated" },
-      cause: { code: -32603, message: "Lost after handoff", data: { sent: "unknown", hash: HASH } },
-    };
-    const norm4100 = toDuskError(wrappedUnder4100);
-    expect(norm4100.reason).toBe("outcome_unknown");
-    expect(norm4100.submission).toBe("unknown");
-    expect((norm4100.data as { hash?: string })?.hash).toBe(HASH);
-
-    const conflictingSub = new DuskError("unauthorized", "Site not authorized", {
-      code: 4100,
-      submission: "unknown",
-    });
-    const normSub = toDuskError(conflictingSub);
-    expect(normSub.reason).toBe("outcome_unknown");
-    expect(normSub.submission).toBe("unknown");
-    expect(normSub.message).not.toMatch(/not authorized/i);
-
-    const rejectWithUnknown = {
-      code: 4001,
-      message: "User rejected the request",
-      data: { sent: "unknown", hash: HASH },
-    };
-    const normRej = toDuskError(rejectWithUnknown);
-    expect(normRej.reason).toBe("outcome_unknown");
-    expect(normRej.submission).toBe("unknown");
-    expect(normRej.message).not.toMatch(/rejected/i);
-    expect((normRej.data as { hash?: string })?.hash).toBe(HASH);
-
-    // Cross-package/structural DuskError with submission:"unknown" preserves uncertainty without instanceof:
-    const crossPkg = Object.assign(new Error("Site not authorized"), {
-      name: "DuskError",
-      reason: "unauthorized",
-      code: 4100,
-      submission: "unknown",
-    });
-    const normCross = toDuskError(crossPkg);
-    expect(normCross.reason).toBe("outcome_unknown");
-    expect(normCross.submission).toBe("unknown");
-    expect(normCross.code).toBe(4900);
-    expect(normCross.message).not.toMatch(/not authorized/i);
-
-    // Outer 4100 with unrelated data.hash NEVER shadows the uncertainty-bearing hop's transaction hash:
-    for (const outerHash of ["not-a-tx-hash", "ee".repeat(32)]) {
-      const shadowed = {
-        code: 4100,
-        message: "Unauthorized",
-        data: { hash: outerHash },
-        cause: { code: -32603, message: "Lost after handoff", data: { sent: "unknown", hash: HASH } },
-      };
-      const normShadow = toDuskError(shadowed);
-      expect(normShadow.reason).toBe("outcome_unknown");
-      expect(normShadow.submission).toBe("unknown");
-      expect((normShadow.data as { hash?: string })?.hash).toBe(HASH);
-
-      // Even when the inner uncertain hop has NO hash, an unrelated outer 4100 data.hash is NEVER adopted:
-      const noInnerHash = {
-        code: 4100,
-        message: "Unauthorized",
-        data: { hash: outerHash },
-        cause: { code: -32603, message: "Lost after handoff", data: { sent: "unknown" } },
-      };
-      const normNoHash = toDuskError(noInnerHash);
-      expect(normNoHash.reason).toBe("outcome_unknown");
-      expect((normNoHash.data as { hash?: string })?.hash).toBeUndefined();
-    }
-
-    // rpcError and plain objects with conflicting 4001/4100 or missing code NEVER leak rejection wording:
     for (const raw of [
-      rpcError(4001, "User rejected the request", { sent: "unknown", hash: HASH }),
-      rpcError(4100, "Not authorized", { sent: "unknown", hash: HASH }),
-      { code: 4001, message: "User rejected", data: { reason: "outcome_unknown", sent: "unknown", hash: HASH } },
-      { message: "User rejected", data: { sent: "unknown", hash: HASH } },
-    ]) {
-      const norm = toDuskError(raw);
-      expect(norm.reason).toBe("outcome_unknown");
-      expect(norm.submission).toBe("unknown");
-      expect(norm.code).toBe(4900);
-      expect(norm.message).not.toMatch(/rejected|not authorized/i);
-      expect((norm.data as { hash?: string })?.hash).toBe(HASH);
+      { code: 4900, message: "Broadcast status unknown", data: { ...data, reason: "outcome_unknown" }, cause: rejected },
+      { ...denied, data: { detail: "unrelated" }, cause },
+      { code: 4001, message: "User rejected", data },
+      rpcError(4001, "User rejected", data),
+      rpcError(4100, "Not authorized", data),
+      { code: 4001, message: "User rejected", data: { ...data, reason: "outcome_unknown" } },
+      { message: "User rejected", data },
+    ]) check(raw, hash);
+
+    check(new DuskError("unauthorized", "Site not authorized", { code: 4100, submission: "unknown" }));
+    check(Object.assign(new Error("Site not authorized"), {
+      name: "DuskError", reason: "unauthorized", code: 4100, submission: "unknown",
+    }));
+    for (const outerHash of ["not-a-tx-hash", "ee".repeat(32)]) {
+      const outer = { ...denied, data: { hash: outerHash } };
+      check({ ...outer, cause }, hash);
+      check({ ...outer, cause: { ...cause, data: { sent: "unknown" } } });
     }
   });
 
@@ -237,6 +168,14 @@ describe("values & codecs", () => {
     expect(isHexString("abc")).toBe(false);
     expect(bytesToHex(hexToBytes("0x01ff"))).toBe("01ff");
     expect(bytesToHex(toBytes([0, 255]))).toBe("00ff");
+    expect(bytesToHex(vm.runInNewContext("new Uint8Array([1, 255]).buffer"))).toBe("01ff");
+    expect(bytesToHex(vm.runInNewContext("new Uint8Array([1, 255])"))).toBe("01ff");
+    expect([...toBytes(vm.runInNewContext("new Uint8Array([1, 255]).buffer"))]).toEqual([1, 255]);
+    expect([...toBytes(vm.runInNewContext("new Uint8Array([1, 255])"))]).toEqual([1, 255]);
+    for (const bad of ["0x01ff", "01ff", 5, { length: 2, 0: 300 }, new Set([256]), { [Symbol.toStringTag]: "ArrayBuffer", length: 32 }]) {
+      expect(() => bytesToHex(bad as never)).toThrow();
+    }
+    expect(() => toBytes({ [Symbol.toStringTag]: "ArrayBuffer", length: 32 })).toThrow();
     expect(() => bytesToHex([256])).toThrow(RangeError);
     expect(() => bytesToHex([-1])).toThrow(RangeError);
     expect(() => bytesToHex([1.5])).toThrow(RangeError);

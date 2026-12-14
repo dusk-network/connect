@@ -22,7 +22,12 @@ import {
   type SignTypedDataResult,
   type TxReceipt,
 } from "@dusk/connect";
-import { parsePopupEnvelope, encodePopupEnvelope } from "@dusk/connect/popup";
+import {
+  parsePopupEnvelope,
+  encodePopupEnvelope,
+  isAllowedOpenerOrigin,
+  type PopupParseFailure,
+} from "@dusk/connect/popup";
 import { defineDuskConnectButton, createDuskConnectKit } from "@dusk/connect/ui";
 
 const app = createDuskApp({
@@ -77,9 +82,21 @@ const receiptPromise: Promise<TxReceipt> = node.waitForTx("00".repeat(32));
 const contract = createDuskContract({
   contractId: "0x" + "ab".repeat(32),
   driverUrl: "https://example.com/driver.wasm",
+  driverSha256: "8e414705a13359da1954533dffdacfbb481f6119bc1089c8827f088d386bb3a0",
   node,
   wallet,
 });
+const pinnedApp = createDuskApp({
+  nodeUrl: "https://testnet.nodes.dusk.network",
+  contracts: {
+    sample: {
+      contractId: "0x" + "ab".repeat(32),
+      driverUrl: "https://example.com/driver.wasm",
+      driverSha256: "8e414705a13359da1954533dffdacfbb481f6119bc1089c8827f088d386bb3a0",
+    },
+  },
+});
+void pinnedApp;
 // @ts-expect-error defaultWrite does not accept autoConnect.
 createDuskContract({ contractId: "0x" + "ab".repeat(32), driverUrl: "https://example.com/d.wasm", defaultWrite: { autoConnect: true } });
 // @ts-expect-error contract_call does not accept memo.
@@ -95,6 +112,12 @@ const parsed = parsePopupEnvelope(
     boot: "0123456789abcdef0123456789abcdef",
   })
 );
+if (!parsed.ok) {
+  const code: PopupParseFailure = parsed.reasonCode;
+  void code;
+}
+const allowedOpener: boolean = isAllowedOpenerOrigin("https://dapp.example", "https://wallet.dusk.network");
+void allowedOpener;
 const lazyWallet = createDuskWallet({ autoDiscover: false });
 const msgSig: SignMessageResult = await wallet.signMessage({ message: "hi" });
 const typedSig: SignTypedDataResult = await wallet.signTypedData({

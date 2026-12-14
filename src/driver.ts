@@ -2,6 +2,8 @@
  * Rust `ConvertibleContract` WASM data-driver bindings and self-evicting cache.
  */
 
+import { bytesToHex } from "./values.js";
+
 /** Contract data-driver interface used to encode and decode RKYV contract calls. */
 export type DuskDataDriver = {
   init?: () => number | void;
@@ -13,49 +15,34 @@ export type DuskDataDriver = {
   getVersion: () => string;
 };
 
+export type DuskDriverOptions = {
+  fetch?: typeof fetch;
+  init?: RequestInit;
+  /** Trusted SHA-256 digest of the WASM bytes as 64 hex digits. */
+  sha256?: string;
+};
+
 /** Self-evicting cache for fetched WASM data-drivers (failed fetches are never pinned). */
 export type DuskDriverCache = Readonly<{
-  get(url: string, opts?: { fetch?: typeof fetch; init?: RequestInit }): Promise<DuskDataDriver>;
+  get(url: string, opts?: DuskDriverOptions): Promise<DuskDataDriver>;
   clear(): void;
 }>;
+
+type DriverCall = (
+  namePtr: number, nameLen: number,
+  dataPtr: number, dataLen: number,
+  outPtr: number, outSize: number
+) => number;
 
 type WasmExports = WebAssembly.Exports & {
   memory: WebAssembly.Memory;
   alloc: (len: number) => number;
   dealloc: (ptr: number, len: number) => void;
   get_last_error: (outPtr: number, outSize: number) => number;
-  encode_input_fn: (
-    fnPtr: number,
-    fnLen: number,
-    jsonPtr: number,
-    jsonLen: number,
-    outPtr: number,
-    outSize: number
-  ) => number;
-  decode_input_fn: (
-    fnPtr: number,
-    fnLen: number,
-    rkyvPtr: number,
-    rkyvLen: number,
-    outPtr: number,
-    outSize: number
-  ) => number;
-  decode_output_fn: (
-    fnPtr: number,
-    fnLen: number,
-    rkyvPtr: number,
-    rkyvLen: number,
-    outPtr: number,
-    outSize: number
-  ) => number;
-  decode_event: (
-    evPtr: number,
-    evLen: number,
-    rkyvPtr: number,
-    rkyvLen: number,
-    outPtr: number,
-    outSize: number
-  ) => number;
+  encode_input_fn: DriverCall;
+  decode_input_fn: DriverCall;
+  decode_output_fn: DriverCall;
+  decode_event: DriverCall;
   get_schema: (outPtr: number, outSize: number) => number;
   get_version: (outPtr: number, outSize: number) => number;
   init?: () => number;
@@ -63,7 +50,6 @@ type WasmExports = WebAssembly.Exports & {
 
 const OUT_START = 64 * 1024;
 const OUT_MAX = 2 * 1024 * 1024;
-const OUT_TRIES = 6;
 
 function looksLikeBufferTooSmall(err: string): boolean {
   const s = err.toLowerCase();
@@ -111,9 +97,32 @@ export function encodeDriverJson(value: unknown): string {
   return serialize(value);
 }
 
-/** Instantiate a {@link DuskDataDriver} from compiled WASM bytes. */
-export async function loadWasmDataDriver(bytes: Uint8Array | ArrayBuffer): Promise<DuskDataDriver> {
-  const wasmBytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+function digestPin(pin: unknown): string | undefined {
+  if (pin === undefined) return;
+  if (typeof pin !== "string" || !/^[a-f0-9]{64}$/i.test(pin)) {
+    throw new TypeError("sha256 must be 64 hex digits");
+  }
+  return pin.toLowerCase();
+}
+
+/** Instantiate a data-driver, optionally verifying a private copy before executing any WASM. */
+export async function loadWasmDataDriver(
+  bytes: Uint8Array | ArrayBuffer,
+  { sha256 }: Pick<DuskDriverOptions, "sha256"> = {}
+): Promise<DuskDataDriver> {
+  return instantiateDriver(bytes, digestPin(sha256));
+}
+
+async function instantiateDriver(bytes: Uint8Array | ArrayBuffer, pin?: string): Promise<DuskDataDriver> {
+  let wasmBytes = ArrayBuffer.isView(bytes)
+    ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    : new Uint8Array(bytes);
+  if (pin) {
+    const copy = new Uint8Array(wasmBytes);
+    const digest = await crypto.subtle.digest("SHA-256", copy);
+    if (bytesToHex(new Uint8Array(digest)) !== pin) throw new Error("Data-driver SHA-256 mismatch");
+    wasmBytes = copy;
+  }
   const instantiated = (await WebAssembly.instantiate(
     wasmBytes,
     { env: {} } as WebAssembly.Imports
@@ -148,9 +157,6 @@ export async function loadWasmDataDriver(bytes: Uint8Array | ArrayBuffer): Promi
     }
   };
 
-  const withAllocStr = <T>(s: string, fn: (ptr: number, len: number) => T): T =>
-    withAllocBytes(enc.encode(s), fn);
-
   const readOut = (ptr: number, outSize: number): Uint8Array => {
     const n = new DataView(memory.buffer, ptr, 4).getUint32(0, true);
     if (n > outSize - 4) throw new Error(`Invalid output size: ${n}`);
@@ -158,19 +164,13 @@ export async function loadWasmDataDriver(bytes: Uint8Array | ArrayBuffer): Promi
   };
 
   const getLastError = (): string => {
-    let outSize = 4 * 1024;
-    for (let i = 0; i < 6; i++) {
-      const bufSize = outSize;
+    for (let bufSize = 4096; bufSize <= OUT_START; bufSize *= 2) {
       const outPtr = exports.alloc(bufSize);
       try {
         exports.get_last_error(outPtr, bufSize);
         return dec.decode(readOut(outPtr, bufSize));
       } catch (e: unknown) {
-        if (String((e as Error)?.message ?? "").includes("Invalid output size") && bufSize < 64 * 1024) {
-          outSize = bufSize * 2;
-          continue;
-        }
-        return "";
+        if (!(e instanceof Error && e.message.includes("Invalid output size"))) return "";
       } finally {
         safeDealloc(outPtr, bufSize);
       }
@@ -179,53 +179,34 @@ export async function loadWasmDataDriver(bytes: Uint8Array | ArrayBuffer): Promi
   };
 
   const callOut = (ffi: (outPtr: number, outSize: number) => number): Uint8Array => {
-    let outSize = OUT_START;
-    for (let attempt = 0; attempt < OUT_TRIES; attempt++) {
-      const bufSize = outSize;
+    for (let bufSize = OUT_START; ; bufSize *= 2) {
       const outPtr = exports.alloc(bufSize);
       try {
         const code = ffi(outPtr, bufSize);
         if (code === 0) return readOut(outPtr, bufSize);
         const err = getLastError();
-        if (err && looksLikeBufferTooSmall(err) && bufSize < OUT_MAX) {
-          outSize = Math.min(bufSize * 2, OUT_MAX);
-          continue;
-        }
+        if (bufSize < OUT_MAX && looksLikeBufferTooSmall(err)) continue;
         throw new Error(`FFI call failed (${code}): ${err || "unknown error"}`);
       } finally {
         safeDealloc(outPtr, bufSize);
       }
     }
-    throw new Error("FFI call failed: output buffer too small (max retries reached)");
   };
 
-  const callStrBytes = (
-    ffi: (a: number, b: number, c: number, d: number, e: number, f: number) => number,
-    name: string,
-    rkyvBytes: Uint8Array
-  ): unknown =>
-    JSON.parse(
-      dec.decode(
-        withAllocStr(name, (namePtr, nameLen) =>
-          withAllocBytes(rkyvBytes, (bPtr, bLen) =>
-            callOut((outPtr, outSize) => ffi(namePtr, nameLen, bPtr, bLen, outPtr, outSize))
-          )
-        )
+  const call = (ffi: DriverCall, name: string, input: Uint8Array) =>
+    withAllocBytes(enc.encode(String(name)), (namePtr, nameLen) =>
+      withAllocBytes(input, (ptr, len) =>
+        callOut((out, size) => ffi(namePtr, nameLen, ptr, len, out, size))
       )
     );
+  const decode = (ffi: DriverCall) => (name: string, bytes: Uint8Array) =>
+    JSON.parse(dec.decode(call(ffi, name, bytes)));
 
   return {
-    encodeInputFn: (fnName, json) =>
-      withAllocStr(String(fnName), (fnPtr, fnLen) =>
-        withAllocStr(String(json), (jsonPtr, jsonLen) =>
-          callOut((outPtr, outSize) =>
-            exports.encode_input_fn(fnPtr, fnLen, jsonPtr, jsonLen, outPtr, outSize)
-          )
-        )
-      ),
-    decodeInputFn: (fnName, rkyvBytes) => callStrBytes(exports.decode_input_fn, String(fnName), rkyvBytes),
-    decodeOutputFn: (fnName, rkyvBytes) => callStrBytes(exports.decode_output_fn, String(fnName), rkyvBytes),
-    decodeEvent: (eventName, rkyvBytes) => callStrBytes(exports.decode_event, String(eventName), rkyvBytes),
+    encodeInputFn: (name, json) => call(exports.encode_input_fn, name, enc.encode(String(json))),
+    decodeInputFn: decode(exports.decode_input_fn),
+    decodeOutputFn: decode(exports.decode_output_fn),
+    decodeEvent: decode(exports.decode_event),
     getSchema: () => JSON.parse(dec.decode(callOut((outPtr, outSize) => exports.get_schema(outPtr, outSize)))),
     getVersion: () => dec.decode(callOut((outPtr, outSize) => exports.get_version(outPtr, outSize))),
     init: () => exports.init?.(),
@@ -235,12 +216,16 @@ export async function loadWasmDataDriver(bytes: Uint8Array | ArrayBuffer): Promi
 /** Fetch, instantiate, and initialize a WASM data-driver from a URL. */
 export async function fetchWasmDataDriver(
   url: string,
-  opts: { fetch?: typeof fetch; init?: RequestInit } = {}
+  opts: DuskDriverOptions = {}
 ): Promise<DuskDataDriver> {
+  return fetchDriver(url, opts, digestPin(opts.sha256));
+}
+
+async function fetchDriver(url: string, opts: DuskDriverOptions, pin?: string): Promise<DuskDataDriver> {
   const f = opts.fetch ?? fetch;
   const res = await f(url, opts.init);
   if (!res.ok) throw new Error(`Failed to fetch data-driver wasm (${res.status} ${res.statusText})`);
-  const driver = await loadWasmDataDriver(new Uint8Array(await res.arrayBuffer()));
+  const driver = await instantiateDriver(await res.arrayBuffer(), pin);
   try {
     driver.init?.();
   } catch {
@@ -249,15 +234,22 @@ export async function fetchWasmDataDriver(
   return driver;
 }
 
-/** Create a URL-keyed WASM data-driver cache that evicts rejected loads so retries succeed cleanly. */
+/** Create a URL and digest keyed WASM data-driver cache that evicts rejected loads so retries succeed cleanly. */
 export function createDriverCache(): DuskDriverCache {
   const cache = new Map<string, Promise<DuskDataDriver>>();
   return Object.freeze({
-    get(url, opts) {
-      const key = String(url);
+    get(url, opts = {}) {
+      let sha256;
+      try {
+        sha256 = digestPin(opts.sha256);
+      } catch (err) {
+        return Promise.reject(err);
+      }
+      const href = String(url);
+      const key = JSON.stringify([href, sha256]);
       const existing = cache.get(key);
       if (existing) return existing;
-      const pending = fetchWasmDataDriver(key, opts).catch((err) => {
+      const pending = fetchDriver(href, opts, sha256).catch((err) => {
         if (cache.get(key) === pending) cache.delete(key);
         throw err;
       });

@@ -1,6 +1,6 @@
 {
   "name": "@dusk/connect",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Dusk Connect: multi-transport Dusk Wallet SDK, hardened web-wallet popup protocol, Rusk node/contract helpers, and optional connect UI.",
   "author": "Dusk Network",
   "license": "MIT",

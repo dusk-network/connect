@@ -10,6 +10,19 @@ A lean, zero-dependency, framework-agnostic SDK for **multi-transport Dusk Walle
 - `@dusk/connect/popup` — Canonical cross-origin popup wire protocol (`dusk.connect.popup` v1) and `createWebPopupProvider`.
 - `@dusk/connect/ui` — Side-effect-free `createDuskConnectModal`, `createDuskConnectKit`, and `<dusk-connect-button>` (explicitly registered via `defineDuskConnectButton()`).
 
+## Popup requests
+
+Wallet responders can import `parsePopupEnvelope` and `isAllowedOpenerOrigin` from `@dusk/connect/popup`.
+Check that the message comes from the live opener, validate its exact origin against the wallet's own origin,
+and bind subsequent messages to the same origin and session. The parser accepts v1 JSON strings.
+On failure, use `reasonCode` for routing and `reason` for diagnostics.
+
+| Code | Meaning |
+| --- | --- |
+| `invalid_method_type` | Missing or non-string `REQ.method` |
+| `unsupported_method` | String outside the interactive method list |
+| `invalid_envelope` | Other format, size, or validation failure |
+
 ## Quick Start
 
 ```ts
@@ -75,6 +88,21 @@ type DuskSession =
       readonly network: DuskNetwork | null;
     };
 ```
+
+## Pinning a data-driver
+
+Pass a trusted SHA-256 digest (64 hexadecimal digits, case insensitive) to verify the WASM bytes before instantiation.
+Pinned loads require Web Crypto. The cache isolates each URL and digest pair from unpinned loads and evicts failed loads.
+
+```ts
+import { createDriverCache } from "@dusk/connect";
+
+const drivers = createDriverCache();
+const driver = await drivers.get(driverUrl, { sha256: trustedDigest });
+```
+
+The same `sha256` option works with `fetchWasmDataDriver(url, options)` and `loadWasmDataDriver(bytes, options)`.
+Omit the option for unpinned loading.
 
 ## Contracts & App Container
 

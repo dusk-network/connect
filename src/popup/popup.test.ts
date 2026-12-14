@@ -6,11 +6,12 @@ import {
   POPUP_PROTOCOL_VERSION,
   encodePopupEnvelope,
   isAllowedPopupOrigin,
+  isAllowedOpenerOrigin,
   parsePopupEnvelope,
   resolveWalletConnectUrl,
   type PopupEnvelope,
   type PopupReqMessage,
-} from "./protocol.js";
+} from "./index.js";
 import { createWebPopupProvider, isWebPopupProvider } from "./provider.js";
 import { SAMPLE_CONTRACT_ID } from "../test/fixture.js";
 
@@ -85,6 +86,14 @@ describe("popup protocol security & lifecycle", () => {
       isAllowedPopupOrigin("https://app.dusk.network", { selfOrigin: "https://app.dusk.network" })
     ).toBe(false);
 
+    expect(isAllowedOpenerOrigin("https://app.example", WALLET_ORIGIN)).toBe(true);
+    for (const bad of [WALLET_ORIGIN, "null", "https://app.example/", "http://localhost", "https://u@a.test"]) {
+      expect(isAllowedOpenerOrigin(bad, WALLET_ORIGIN)).toBe(false);
+    }
+    for (const badSelf of ["", "null", "http://wallet.dusk.network", `${WALLET_ORIGIN}/`]) {
+      expect(isAllowedOpenerOrigin("https://app.example", badSelf)).toBe(false);
+    }
+    expect(isAllowedOpenerOrigin("http://localhost", WALLET_ORIGIN, true)).toBe(true);
     expect(resolveWalletConnectUrl(CONNECT_URL).walletOrigin).toBe(WALLET_ORIGIN);
     expect(() => resolveWalletConnectUrl(`${WALLET_ORIGIN}/`)).toThrow(TypeError);
     expect(() => resolveWalletConnectUrl(`${CONNECT_URL}?foo=1`)).toThrow(TypeError);
@@ -110,6 +119,21 @@ describe("popup protocol security & lifecycle", () => {
     ).toBe(false);
   });
 
+  it("accepts each wire limit exactly and rejects the next increment", () => {
+    const req = { ...HEADER, type: "REQ", sessionId: BOOT, requestId: "id", method: "dusk_signAuth" };
+    const encode = (params: unknown) => JSON.stringify({ ...req, params });
+    const room = 256 * 1024 - encode("").length;
+    const keys = (n: number) => Object.fromEntries(Array.from({ length: n }, (_, i) => [i, null]));
+    const nested = (n: number) => Array(n).fill(null).reduce(value => [value], null);
+    for (const [at, beyond] of [
+      ["é".repeat(room >> 1) + "x".repeat(room % 2), "é".repeat((room >> 1) + 1)],
+      [keys(256), keys(257)], [Array(1024), Array(1025)], [nested(15), nested(16)],
+    ]) {
+      expect(parsePopupEnvelope(encode(at)).ok).toBe(true);
+      expect(parsePopupEnvelope(encode(beyond))).toMatchObject({ ok: false, reasonCode: "invalid_envelope" });
+    }
+  });
+
   it("returns { ok: false } instead of throwing when an envelope field has the wrong JSON type", () => {
     const base = { protocol: POPUP_PROTOCOL_ID, v: POPUP_PROTOCOL_VERSION, boot: BOOT };
     const req = { ...base, type: "REQ", sessionId: BOOT, requestId: "req-1", method: "dusk_signAuth" };
@@ -132,16 +156,19 @@ describe("popup protocol security & lifecycle", () => {
       ]) {
         expect(parsePopupEnvelope(JSON.stringify(envelope))).toEqual({
           ok: false,
+          reasonCode: "method" in envelope && envelope.method === bad ? "invalid_method_type" : "invalid_envelope",
           reason: expect.any(String),
         });
       }
     }
     expect(parsePopupEnvelope(JSON.stringify({ ...req, method: {} }))).toEqual({
       ok: false,
+      reasonCode: "invalid_method_type",
       reason: "Disallowed or unknown REQ.method: object",
     });
     expect(parsePopupEnvelope(JSON.stringify({ ...req, method: "eth_sign" }))).toEqual({
       ok: false,
+      reasonCode: "unsupported_method",
       reason: "Disallowed or unknown REQ.method: eth_sign",
     });
   });
@@ -152,6 +179,10 @@ describe("popup protocol security & lifecycle", () => {
 
     const provider = createWebPopupProvider({ connectUrl: CONNECT_URL, windowRef: host });
     expect(isWebPopupProvider(provider)).toBe(true);
+    const events: string[] = [];
+    for (const name of ["chainChanged", "duskNodeChanged", "profilesChanged", "connect", "disconnect"]) {
+      provider.on(name, () => events.push(name));
+    }
     // Zero listener leak before user ever interacts!
     expect(messageListeners.size).toBe(0);
 
@@ -162,6 +193,12 @@ describe("popup protocol security & lifecycle", () => {
     await Promise.resolve();
     const reqEnv = postedReq(popup);
 
+    // Mismatched boot token on RES must be ignored so spoofed frames cannot settle requests.
+    deliver(WALLET_ORIGIN, popup.win, encodePopupEnvelope({
+      protocol: POPUP_PROTOCOL_ID, v: POPUP_PROTOCOL_VERSION,
+      boot: "ff".repeat(16), sessionId: reqEnv.sessionId, requestId: reqEnv.requestId,
+      type: "RES", ok: false, error: { code: 4001, message: "spoofed" },
+    }));
     deliver(WALLET_ORIGIN, popup.win, replyTo(reqEnv, {
       type: "RES", ok: true,
       result: [{ profileId: "p0", account: "acct0", name: "InvalidUpper.dusk" }],
@@ -175,15 +212,26 @@ describe("popup protocol security & lifecycle", () => {
     }));
 
     await reqPromise;
+    expect(events).toEqual(["chainChanged", "duskNodeChanged", "profilesChanged", "connect"]);
     // Detached cleanly after terminal/non-keepAlive response!
     expect(messageListeners.size).toBe(0);
     // Invalid uppercase .dusk name stripped by shared values.ts normalizer!
-    expect(provider.profiles[0]?.name).toBeUndefined();
+    expect(provider.profiles?.[0]?.name).toBeUndefined();
     expect(provider.node).toEqual({
       chainId: "dusk:2",
       nodeUrl: "https://testnet.nodes.dusk.network",
       networkName: "Testnet",
     });
+
+    events.length = 0;
+    popup.raw.closed = false;
+    const disconnect = provider.request({ method: "dusk_disconnect" });
+    deliver(WALLET_ORIGIN, popup.win, READY);
+    await Promise.resolve();
+    const request = postedReq(popup, popup.posted.length - 1);
+    deliver(WALLET_ORIGIN, popup.win, replyTo(request, { type: "RES", ok: true, result: true }));
+    await disconnect;
+    expect(events).toEqual(["profilesChanged", "disconnect"]);
 
     // Authoritative msg.state (authorized: false or newer profiles) must win over conflicting msg.result!
     for (const scenario of [

@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Dusk Connect - Schema Explorer</title>
-    <link rel="stylesheet" href="./style.css" />
+    <link rel="stylesheet" href="../dusk-theme.css" />
   </head>
   <body>
     <header class="hero">
@@ -17,7 +17,7 @@
         <nav class="appMenu" aria-label="Examples">
           <a class="appMenuItem" href="../vanilla/" data-icon="◐">Connect</a>
           <a class="appMenuItem" href="../reference-wallet/" data-icon="⎔">Reference wallet</a>
-          <a class="appMenuItem" href="../schema-explorer/" data-icon="▲">Schema explorer</a>
+          <a class="appMenuItem" aria-current="page" href="../schema-explorer/" data-icon="▲">Schema explorer</a>
         </nav>
 
         <p>Inspect a data-driver schema and interact with contract methods.</p>
@@ -46,7 +46,7 @@
           <label class="label" for="input-driver">Driver URL</label>
           <input id="input-driver" class="input" type="text" placeholder="./data_driver.wasm" />
         </div>
-        <div class="panel-actions">
+        <div class="actions">
           <button id="btn-apply" class="btn primary" type="button">Load schema</button>
           <dusk-connect-button id="connectBtn"></dusk-connect-button>
         </div>
