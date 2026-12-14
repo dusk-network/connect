@@ -474,8 +474,14 @@ describe("wallet RPCs", () => {
       if (url.endsWith("/on/blocks/gas-price")) return Response.json({ average: 1, max: 5, median: 2, min: 1 });
       throw Error("unexpected request");
     });
-    const { ext, wallet } = setup(extension(), { nodeUrl: TESTNET.nodeUrl, expectedChainId: TESTNET.chainId, fetch });
-    ext.setHandler(() => { throw new DuskError("unsupported", "unsupported", { code: ERROR_CODES.UNSUPPORTED }); });
+    const { ext, wallet } = setup(extension(), {
+      nodeUrl: TESTNET.nodeUrl,
+      expectedChainId: TESTNET.chainId,
+      fetch,
+    });
+    ext.setHandler(() => {
+      throw new DuskError("unsupported", "unsupported", { code: ERROR_CODES.UNSUPPORTED });
+    });
     for (const raw of [false, true]) {
       const balance = raw ? wallet.request("dusk_getPublicBalance") : wallet.getPublicBalance();
       const gas = raw ? wallet.request("dusk_estimateGas") : wallet.estimateGas();
@@ -515,7 +521,14 @@ describe("wallet RPCs", () => {
       features: { signMessage: false, signTypedDataVersions: [1] },
     });
     expect(wallet.state.capabilities).toBe(caps);
-    for (const value of [caps, caps.methods, caps.txKinds, caps.limits, caps.features, caps.features?.signTypedDataVersions]) {
+    for (const value of [
+      caps,
+      caps.methods,
+      caps.txKinds,
+      caps.limits,
+      caps.features,
+      caps.features?.signTypedDataVersions,
+    ]) {
       expect(Object.isFrozen(value)).toBe(true);
     }
     wallet.destroy();
@@ -523,11 +536,23 @@ describe("wallet RPCs", () => {
 
   it("fails closed on unreadable balance and gas fields", async () => {
     const { ext, wallet } = setup();
-    for (const value of [null, {}, { value: undefined }, { value: "bad" }, { value: "-1" }, { value: "1.5" }]) {
+    for (const value of [
+      null,
+      {},
+      { value: undefined },
+      { value: "bad" },
+      { value: "-1" },
+      { value: "1.5" },
+    ]) {
       reply(ext, { dusk_getPublicBalance: value });
       await expect(wallet.getPublicBalance()).rejects.toSatisfy(reason("internal"));
     }
-    for (const gas of [null, {}, { average: "1", max: "bad", median: "1", min: "1" }, { average: -1 }]) {
+    for (const gas of [
+      null,
+      {},
+      { average: "1", max: "bad", median: "1", min: "1" },
+      { average: -1 },
+    ]) {
       reply(ext, { dusk_estimateGas: gas });
       await expect(wallet.estimateGas()).rejects.toSatisfy(reason("internal"));
     }
@@ -539,17 +564,26 @@ describe("wallet RPCs", () => {
     const signature = (signature: string) => ({ signature, account: ACCT_0 });
     const address = "shielded-addr-0";
     reply(ext, {
-      dusk_profiles: [PROFILE_0], dusk_chainId: TESTNET.chainId, dusk_getCapabilities: { provider: "dusk" },
+      dusk_profiles: [PROFILE_0],
+      dusk_chainId: TESTNET.chainId,
+      dusk_getCapabilities: { provider: "dusk" },
       dusk_requestShieldedAddress: { address, ...PIN, profileId: PROFILE_0.profileId },
-      dusk_signMessage: signature("0xsig"), dusk_signTypedData: signature("0xtdsig"),
-      dusk_signAuth: signature("0xauthsig"), dusk_watchAsset: true, dusk_openPaymentLink: true,
+      dusk_signMessage: signature("0xsig"),
+      dusk_signTypedData: signature("0xtdsig"),
+      dusk_signAuth: signature("0xauthsig"),
+      dusk_watchAsset: true,
+      dusk_openPaymentLink: true,
     });
     await Promise.all([wallet.refresh(), wallet.refresh()]);
     expect(ext.calls.filter(c => c.method === "dusk_profiles")).toHaveLength(1);
     expect((await wallet.requestShieldedAddress()).address).toBe(address);
     expect(wallet.state.session).toMatchObject({ profile: { shieldedAddress: address } });
-    const mail = { domain: { name: "Demo" }, primaryType: "Mail", message: { body: "hi" },
-      types: { Mail: [{ name: "body", type: "string" }] } };
+    const mail = {
+      domain: { name: "Demo" },
+      primaryType: "Mail",
+      message: { body: "hi" },
+      types: { Mail: [{ name: "body", type: "string" }] },
+    };
     for (const pin of [{ expected: PIN }, {}]) {
       const message = new Uint8Array([0x68, 0x69]);
       await expect(wallet.signMessage({ message, ...pin })).resolves.toEqual(signature("0xsig"));
@@ -567,7 +601,9 @@ describe("wallet RPCs", () => {
       type: "DRC20", options: { contractId: SAMPLE_CONTRACT_ID, tokenId: "7" },
     });
     await expect(wallet.openPaymentLink({ link: "https://wallet.dusk.network/send" })).resolves.toBe(true);
-    ext.setHandler(() => { throw new Error("wrapped", { cause: new DuskError("user_rejected", "denied") }); });
+    ext.setHandler(() => {
+      throw new Error("wrapped", { cause: new DuskError("user_rejected", "denied") });
+    });
     await expect(wallet.signAuth({ nonce: "n1" })).rejects.toSatisfy(reason("user_rejected"));
     ext.setHandler(() => new Promise(() => {}));
     await expect(wallet.getCapabilities()).rejects.toSatisfy(reason("timeout"));
@@ -761,12 +797,14 @@ describe("send safety", () => {
     await wallet.request("dusk_custom", { ok: true });
     for (const call of ext.calls) expect(call.expected).toBeUndefined();
 
-    // Hostile throwing error accessors after dispatch fail closed as outcome_unknown.
-    const hostile = Object.defineProperty(new Error("boom"), "data", { get() { throw new Error("trap"); } });
-    ext.setHandler(() => Promise.reject(hostile));
-    await expect(wallet.sendTransaction(TRANSFER)).rejects.toMatchObject({
-      reason: "outcome_unknown", submission: "unknown",
-    });
+    // Hostile throwing error accessors (data/cause) after dispatch fail closed as outcome_unknown.
+    for (const key of ["data", "cause"] as const) {
+      const hostile = Object.defineProperty(new Error("boom"), key, { get() { throw new Error("trap"); } });
+      ext.setHandler(() => Promise.reject(hostile));
+      await expect(wallet.sendTransaction(TRANSFER)).rejects.toMatchObject({
+        reason: "outcome_unknown", submission: "unknown",
+      });
+    }
     wallet.destroy();
   });
 

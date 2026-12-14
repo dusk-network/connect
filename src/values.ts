@@ -80,16 +80,43 @@ export function hexToBytes(hex: string): Uint8Array {
   return out;
 }
 
+const abByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")?.get;
+const sabByteLength =
+  typeof SharedArrayBuffer === "function"
+    ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength")?.get
+    : undefined;
+const typedArrayTag = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype),
+  Symbol.toStringTag
+)?.get;
+
+function isArrayBufferLike(value: unknown): value is ArrayBufferLike {
+  for (const get of [abByteLength, sabByteLength]) {
+    if (!get) continue;
+    try {
+      get.call(value);
+      return true;
+    } catch {
+      // not this buffer brand
+    }
+  }
+  return false;
+}
+
+function isRealUint8Array(value: unknown): value is Uint8Array {
+  try {
+    return typedArrayTag?.call(value) === "Uint8Array";
+  } catch {
+    return false;
+  }
+}
+
 /** Encode bytes into a lowercase hex string without `0x`. */
 export function bytesToHex(bytes: ArrayBuffer | Uint8Array | readonly number[]): string {
-  const b =
-    bytes instanceof Uint8Array
-      ? bytes
-      : Array.isArray(bytes)
-        ? arrayToUint8Array(bytes)
-        : ArrayBuffer.isView(bytes)
-          ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-          : new Uint8Array(bytes as ArrayBuffer);
+  if (bytes == null || typeof bytes === "string") {
+    throw new TypeError("bytesToHex requires Uint8Array, ArrayBuffer, or number[]");
+  }
+  const b = bytes instanceof Uint8Array ? bytes : toBytes(bytes);
   let out = "";
   for (let i = 0; i < b.length; i++) {
     out += (b[i] ?? 0).toString(16).padStart(2, "0");
@@ -101,13 +128,8 @@ export function bytesToHex(bytes: ArrayBuffer | Uint8Array | readonly number[]):
 export function toBytes(value: unknown): Uint8Array {
   if (value == null) return new Uint8Array();
   if (value instanceof Uint8Array) return value;
-  const tag = Object.prototype.toString.call(value);
-  if (tag === "[object Uint8Array]" && ArrayBuffer.isView(value)) {
-    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-  }
-  if (value instanceof ArrayBuffer || tag === "[object ArrayBuffer]") {
-    return new Uint8Array(value as ArrayBuffer);
-  }
+  if (isRealUint8Array(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  if (isArrayBufferLike(value)) return new Uint8Array(value);
   if (Array.isArray(value)) return arrayToUint8Array(value);
   if (typeof value === "string") {
     const s = value.trim();

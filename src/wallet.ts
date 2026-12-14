@@ -652,7 +652,12 @@ export class DuskWallet {
       if (!caps) throw new DuskError("internal", "Invalid capabilities response");
       if (this._destroyed || this._gen !== gen) return caps;
       const reconciled = this._cacheCapabilities(caps, networkRev);
-      if (hydrate && this._networkRev === networkRev && this._session.status !== "disconnected" && !this._session.network) {
+      if (
+        hydrate &&
+        this._networkRev === networkRev &&
+        this._session.status !== "disconnected" &&
+        !this._session.network
+      ) {
         const net = normalizeNetwork(caps);
         if (net) this._session = authorizedSession(this._currentProfiles(), net);
       }

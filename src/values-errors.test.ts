@@ -171,6 +171,11 @@ describe("values & codecs", () => {
     expect(bytesToHex(vm.runInNewContext("new Uint8Array([1, 255]).buffer"))).toBe("01ff");
     expect(bytesToHex(vm.runInNewContext("new Uint8Array([1, 255])"))).toBe("01ff");
     expect([...toBytes(vm.runInNewContext("new Uint8Array([1, 255]).buffer"))]).toEqual([1, 255]);
+    expect([...toBytes(vm.runInNewContext("new Uint8Array([1, 255])"))]).toEqual([1, 255]);
+    for (const bad of ["0x01ff", "01ff", 5, { length: 2, 0: 300 }, new Set([256]), { [Symbol.toStringTag]: "ArrayBuffer", length: 32 }]) {
+      expect(() => bytesToHex(bad as never)).toThrow();
+    }
+    expect(() => toBytes({ [Symbol.toStringTag]: "ArrayBuffer", length: 32 })).toThrow();
     expect(() => bytesToHex([256])).toThrow(RangeError);
     expect(() => bytesToHex([-1])).toThrow(RangeError);
     expect(() => bytesToHex([1.5])).toThrow(RangeError);

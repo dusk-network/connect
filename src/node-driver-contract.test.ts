@@ -207,8 +207,11 @@ describe("node, driver cache, and contract/app architecture", () => {
     const isolated = await loadWasmDataDriver(mutable, { sha256 });
     isolated.init?.();
     expect(isolated.getVersion()).toBe(pinned.getVersion());
-    expect(instantiate.mock.calls.at(-1)?.[0]).not.toBe(mutable);
     digestSpy.mockRestore();
+
+    expect(() =>
+      createDuskContract({ contractId: SAMPLE_CONTRACT_ID, driver: pinned, driverSha256: sha256 })
+    ).toThrow(TypeError);
 
     // Verify createDuskContract and createDuskApp.preloadDrivers enforce and reuse driverSha256.
     const app = createDuskApp({

@@ -99,6 +99,9 @@ export function createDuskContract(opts: CreateDuskContractOptions): DuskContrac
   if (!opts.driver && !opts.driverUrl) {
     throw new TypeError("createDuskContract requires either `driver` or `driverUrl`");
   }
+  if (opts.driver && opts.driverSha256 !== undefined) {
+    throw new TypeError("driverSha256 cannot be combined with a preloaded driver");
+  }
   const cache = opts.driverCache ?? createDriverCache();
   const fetchOpt = opts.fetch ? { fetch: opts.fetch } : undefined;
   const driverOpts =
