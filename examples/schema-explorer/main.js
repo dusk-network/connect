@@ -4,6 +4,7 @@ import { createDuskApp, encodeDriverJson } from "../../dist/index.js";
 defineDuskConnectButton();
 const $ = id => document.getElementById(id);
 const chains = { mainnet: "dusk:1", testnet: "dusk:2", devnet: "dusk:3" };
+const BUNDLED_DRIVER_SHA256 = "8e414705a13359da1954533dffdacfbb481f6119bc1089c8827f088d386bb3a0";
 const defaults = {
   network: "testnet",
   nodeUrl: "https://testnet.nodes.dusk.network",
@@ -124,7 +125,12 @@ async function loadSchema() {
   try {
     app = createDuskApp({ nodeUrl });
     $("connectBtn").wallet = app.wallet;
-    const contract = app.contract({ contractId, driverUrl, chain: { chainId: chains[network] } });
+    const contract = app.contract({
+      contractId,
+      driverUrl,
+      ...(driverUrl === defaults.driverUrl ? { driverSha256: BUNDLED_DRIVER_SHA256 } : {}),
+      chain: { chainId: chains[network] },
+    });
     const schema = await contract.schema();
     const version = await contract.version();
     $("contractInfo").textContent = `${contractId} · ${version || "unknown version"}`;

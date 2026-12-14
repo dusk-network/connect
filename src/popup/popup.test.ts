@@ -90,6 +90,9 @@ describe("popup protocol security & lifecycle", () => {
     for (const bad of [WALLET_ORIGIN, "null", "https://app.example/", "http://localhost", "https://u@a.test"]) {
       expect(isAllowedOpenerOrigin(bad, WALLET_ORIGIN)).toBe(false);
     }
+    for (const badSelf of ["", "null", "http://wallet.dusk.network", `${WALLET_ORIGIN}/`]) {
+      expect(isAllowedOpenerOrigin("https://app.example", badSelf)).toBe(false);
+    }
     expect(isAllowedOpenerOrigin("http://localhost", WALLET_ORIGIN, true)).toBe(true);
     expect(resolveWalletConnectUrl(CONNECT_URL).walletOrigin).toBe(WALLET_ORIGIN);
     expect(() => resolveWalletConnectUrl(`${WALLET_ORIGIN}/`)).toThrow(TypeError);
@@ -190,6 +193,12 @@ describe("popup protocol security & lifecycle", () => {
     await Promise.resolve();
     const reqEnv = postedReq(popup);
 
+    // Mismatched boot token on RES must be ignored so spoofed frames cannot settle requests.
+    deliver(WALLET_ORIGIN, popup.win, encodePopupEnvelope({
+      protocol: POPUP_PROTOCOL_ID, v: POPUP_PROTOCOL_VERSION,
+      boot: "ff".repeat(16), sessionId: reqEnv.sessionId, requestId: reqEnv.requestId,
+      type: "RES", ok: false, error: { code: 4001, message: "spoofed" },
+    }));
     deliver(WALLET_ORIGIN, popup.win, replyTo(reqEnv, {
       type: "RES", ok: true,
       result: [{ profileId: "p0", account: "acct0", name: "InvalidUpper.dusk" }],

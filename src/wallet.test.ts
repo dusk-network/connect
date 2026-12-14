@@ -749,6 +749,24 @@ describe("send safety", () => {
       { ...TRANSFER, gas: { price: "2", limit: "3" }, memo: "memo" },
       { ...CALL, deposit: "4" },
     ]);
+
+    // Non-pinnable calls never get auto-pinned, and null params reject with DuskError("invalid_params").
+    ext.calls.length = 0;
+    reply(ext, { dusk_watchAsset: true, dusk_openPaymentLink: true, dusk_custom: "ok" });
+    await expect(wallet.signMessage(null as never)).rejects.toSatisfy(reason("invalid_params"));
+    await expect(wallet.watchAsset(null as never)).rejects.toSatisfy(reason("invalid_params"));
+    await expect(wallet.openPaymentLink(null as never)).rejects.toSatisfy(reason("invalid_params"));
+    await wallet.watchAsset({ type: "DRC-20", options: { contractId: SAMPLE_CONTRACT_ID } });
+    await wallet.openPaymentLink({ link: "dusk:pay?to=alice.dusk" });
+    await wallet.request("dusk_custom", { ok: true });
+    for (const call of ext.calls) expect(call.expected).toBeUndefined();
+
+    // Hostile throwing error accessors after dispatch fail closed as outcome_unknown.
+    const hostile = Object.defineProperty(new Error("boom"), "data", { get() { throw new Error("trap"); } });
+    ext.setHandler(() => Promise.reject(hostile));
+    await expect(wallet.sendTransaction(TRANSFER)).rejects.toMatchObject({
+      reason: "outcome_unknown", submission: "unknown",
+    });
     wallet.destroy();
   });
 

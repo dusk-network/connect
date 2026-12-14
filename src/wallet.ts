@@ -788,8 +788,14 @@ export class DuskWallet {
   }
 
   /** Sign a message, encoding binary input as hex. */
-  async signMessage({ message, domain, expected }: SignMessageParams): Promise<SignMessageResult> {
-    return this._dispatch(RPC.message, { message, expected, ...(domain !== undefined && { domain }) });
+  async signMessage(params: SignMessageParams): Promise<SignMessageResult> {
+    const p = plainRecord(params);
+    if (!p) throw invalidParams("dusk_signMessage requires { message }");
+    return this._dispatch(RPC.message, {
+      message: p.message,
+      expected: p.expected,
+      ...(p.domain !== undefined && { domain: p.domain }),
+    });
   }
 
   /** Sign EIP-712-style Dusk Typed Data v1. */
@@ -803,13 +809,13 @@ export class DuskWallet {
   }
 
   /** Suggest adding a DRC-20 / DRC-721 asset to the user's wallet. */
-  async watchAsset({ type, options }: WatchAssetParams): Promise<boolean> {
-    return Boolean(await this._dispatch(RPC.asset, { type, options }));
+  async watchAsset(params: WatchAssetParams): Promise<boolean> {
+    return Boolean(await this._dispatch(RPC.asset, params));
   }
 
   /** Hand a Dusk payment request link over to the wallet extension (requires user gesture). */
   async openPaymentLink(params: OpenPaymentLinkParams): Promise<boolean> {
-    return Boolean(await this._dispatch(RPC.payment, { link: params.link }));
+    return Boolean(await this._dispatch(RPC.payment, params));
   }
 
   /** Low-level wire RPC, with the same node fallbacks, context pins and send outcomes as typed calls. */
@@ -1076,18 +1082,24 @@ export class DuskWallet {
    * when it happened before dispatch or proves nothing was broadcast, and unknown in every other case.
    */
   private _classifySendError(err: unknown, dispatched: boolean): DuskError {
-    const error = toDuskError(err);
-    const data = plainRecord(error.data);
-    // toDuskError has already isolated metadata from uncertainty-bearing causes.
-    if (error.reason === "outcome_unknown" || error.submission === "unknown") {
-      return outcomeUnknownError(error.message, data, error);
+    try {
+      const error = toDuskError(err);
+      const data = plainRecord(error.data);
+      // toDuskError has already isolated metadata from uncertainty-bearing causes.
+      if (error.reason === "outcome_unknown" || error.submission === "unknown") {
+        return outcomeUnknownError(error.message, data, error);
+      }
+      if (!dispatched || data?.sent === false || error.submission === "not_sent" ||
+          NOT_SENT_REASONS.has(error.reason) || (error.code !== undefined && REJECTION_CODES.has(error.code))) {
+        return asNotSent(error);
+      }
+      const hash = trimmed(data?.hash);
+      return outcomeUnknownError(DEFAULT_OUTCOME_UNKNOWN_MESSAGE, { ...data, ...(hash && { hash }) }, error);
+    } catch (classifyErr) {
+      return dispatched
+        ? outcomeUnknownError(DEFAULT_OUTCOME_UNKNOWN_MESSAGE, null, classifyErr)
+        : new DuskError("internal", "Unknown Dusk wallet error", { submission: "not_sent", cause: classifyErr });
     }
-    if (!dispatched || data?.sent === false || error.submission === "not_sent" ||
-        NOT_SENT_REASONS.has(error.reason) || (error.code !== undefined && REJECTION_CODES.has(error.code))) {
-      return asNotSent(error);
-    }
-    const hash = trimmed(data?.hash);
-    return outcomeUnknownError(DEFAULT_OUTCOME_UNKNOWN_MESSAGE, { ...data, ...(hash && { hash }) }, error);
   }
 
   /** All sign/send calls pin the active session before handing control to the provider. */

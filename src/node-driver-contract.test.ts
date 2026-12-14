@@ -1,4 +1,5 @@
 /// <reference types="vite/client" />
+import vm from "node:vm";
 import driverUrl from "../examples/schema-explorer/data_driver.wasm?url&inline";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDuskApp, createDuskContract } from "./contract.js";
@@ -194,9 +195,47 @@ describe("node, driver cache, and contract/app architecture", () => {
     const invalid = { sha256: "f".repeat(64) };
     await expect(loadWasmDataDriver(bytes, invalid)).rejects.toThrow("SHA-256 mismatch");
     await expect(fetchWasmDataDriver(url, { ...invalid, fetch })).rejects.toThrow("SHA-256 mismatch");
+
+    // Verify private copy TOCTOU safety and cross-realm ArrayBuffer digest handling (e.g. jsdom).
+    const mutable = new Uint8Array(bytes.slice(0));
+    const realDigest = crypto.subtle.digest.bind(crypto.subtle);
+    const digestSpy = vi.spyOn(crypto.subtle, "digest").mockImplementationOnce(async (alg, data) => {
+      mutable.fill(0);
+      const raw = new Uint8Array(await realDigest(alg, data));
+      return vm.runInNewContext(`new Uint8Array([${[...raw].join(",")}]).buffer`);
+    });
+    const isolated = await loadWasmDataDriver(mutable, { sha256 });
+    isolated.init?.();
+    expect(isolated.getVersion()).toBe(pinned.getVersion());
+    expect(instantiate.mock.calls.at(-1)?.[0]).not.toBe(mutable);
+    digestSpy.mockRestore();
+
+    // Verify createDuskContract and createDuskApp.preloadDrivers enforce and reuse driverSha256.
+    const app = createDuskApp({
+      nodeUrl: "https://testnet.nodes.dusk.network",
+      fetch,
+      contracts: {
+        pinned: { contractId: SAMPLE_CONTRACT_ID, driverUrl: url, driverSha256: sha256 },
+      },
+    });
+    await app.preloadDrivers();
+    expect(fetch).toHaveBeenCalledTimes(6);
+    expect(await app.contract("pinned").version()).toBe(pinned.getVersion());
+    expect(await app.drivers.get(url, { fetch, sha256 })).toBeDefined();
+    expect(fetch).toHaveBeenCalledTimes(6);
+    await expect(
+      createDuskContract({
+        contractId: SAMPLE_CONTRACT_ID,
+        driverUrl: url,
+        driverSha256: "0".repeat(64),
+        fetch,
+      }).version()
+    ).rejects.toThrow("SHA-256 mismatch");
+    app.destroy();
+
     vi.stubGlobal("crypto", undefined);
     await expect(cache.get("other.wasm", { fetch, sha256 })).rejects.toThrow();
-    expect(instantiate).toHaveBeenCalledTimes(2);
+    expect(instantiate).toHaveBeenCalledTimes(4);
     expect(await cache.get(url, { fetch })).toBe(unpinned);
     expect(await cache.get(url, { fetch, sha256 })).toBe(pinned);
   });

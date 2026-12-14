@@ -82,7 +82,14 @@ export function hexToBytes(hex: string): Uint8Array {
 
 /** Encode bytes into a lowercase hex string without `0x`. */
 export function bytesToHex(bytes: ArrayBuffer | Uint8Array | readonly number[]): string {
-  const b = bytes instanceof Uint8Array ? bytes : toBytes(bytes);
+  const b =
+    bytes instanceof Uint8Array
+      ? bytes
+      : Array.isArray(bytes)
+        ? arrayToUint8Array(bytes)
+        : ArrayBuffer.isView(bytes)
+          ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+          : new Uint8Array(bytes as ArrayBuffer);
   let out = "";
   for (let i = 0; i < b.length; i++) {
     out += (b[i] ?? 0).toString(16).padStart(2, "0");
@@ -94,7 +101,13 @@ export function bytesToHex(bytes: ArrayBuffer | Uint8Array | readonly number[]):
 export function toBytes(value: unknown): Uint8Array {
   if (value == null) return new Uint8Array();
   if (value instanceof Uint8Array) return value;
-  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  const tag = Object.prototype.toString.call(value);
+  if (tag === "[object Uint8Array]" && ArrayBuffer.isView(value)) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+  if (value instanceof ArrayBuffer || tag === "[object ArrayBuffer]") {
+    return new Uint8Array(value as ArrayBuffer);
+  }
   if (Array.isArray(value)) return arrayToUint8Array(value);
   if (typeof value === "string") {
     const s = value.trim();
@@ -429,7 +442,11 @@ export function normalizeWalletParams(method: string, params: unknown): unknown 
     const contractId = validatedContractId(options.contractId);
     const next: Record<string, unknown> = { ...options, contractId };
     if (typeof next.tokenId === "bigint") next.tokenId = next.tokenId.toString();
-    return { ...raw, options: next };
+    return { type: raw!.type, options: next };
+  }
+  if (method === RPC.payment) {
+    if (!raw) throw invalidParams("dusk_openPaymentLink requires { link }");
+    return { link: raw.link };
   }
   return params;
 }

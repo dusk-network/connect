@@ -5,20 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.0.0] - 2026-12-14
 
 ### Added
 
-- Popup v1 parsing now reports a typed `reasonCode`. Wallet responders can check opener origins with `isAllowedOpenerOrigin`.
-- WASM loads and driver cache lookups support an optional SHA-256 pin.
+- Popup v1 parsing (`parsePopupEnvelope`) now reports a stable typed `reasonCode` (`"invalid_envelope" | "invalid_method_type" | "unsupported_method"`), and `@dusk/connect/popup` exports `isAllowedOpenerOrigin` for wallet-side responder checks.
+- WASM data-driver loads (`loadWasmDataDriver`, `fetchWasmDataDriver`, `createDriverCache().get`), `createDuskContract`, and `createDuskApp` (including `preloadDrivers()`) support an optional `sha256` / `driverSha256` pin verified on a private copy before WASM instantiation and isolated by digest in the driver cache.
 
 ### Changed
 
-- Signing and sending share context checks across typed calls and `request()`. A nested signing `params.expected` now becomes the RPC context, and conflicting pins fail before dispatch.
+- Signing and sending share unified parameter normalization and context pinning across typed `DuskWallet` calls, `wallet.request()`, and the popup provider. A nested signing `params.expected` is promoted into the RPC context, and conflicting pins fail closed before dispatch.
+- Invalid `watchAsset(null)`, `openPaymentLink(null)`, and `signMessage(null)` calls reject with `DuskError("invalid_params")` instead of raw `TypeError`, and validation error messages are unified across transports.
 
 ### Fixed
 
-- Fixed `parsePopupEnvelope` throwing a `TypeError` instead of returning `{ ok: false }` when `REQ.method` is an object.
+- Fixed `parsePopupEnvelope` throwing a `TypeError` instead of returning `{ ok: false, reasonCode: "invalid_method_type" }` when `REQ.method` is an object.
+- Hardened `sendTransaction` error classification against hostile error objects with throwing `data` or `cause` getters so post-dispatch failures always fail closed as `outcome_unknown`.
+- Fixed cross-realm `ArrayBuffer` and `Uint8Array` handling in `bytesToHex`, `toBytes`, and SHA-256 WASM driver verification (e.g. under jsdom).
 
 ## [0.5.0] - 2026-12-13
 

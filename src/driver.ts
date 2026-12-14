@@ -114,11 +114,13 @@ export async function loadWasmDataDriver(
 }
 
 async function instantiateDriver(bytes: Uint8Array | ArrayBuffer, pin?: string): Promise<DuskDataDriver> {
-  let wasmBytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let wasmBytes = ArrayBuffer.isView(bytes)
+    ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    : new Uint8Array(bytes);
   if (pin) {
     const copy = new Uint8Array(wasmBytes);
     const digest = await crypto.subtle.digest("SHA-256", copy);
-    if (bytesToHex(digest) !== pin) throw new Error("Data-driver SHA-256 mismatch");
+    if (bytesToHex(new Uint8Array(digest)) !== pin) throw new Error("Data-driver SHA-256 mismatch");
     wasmBytes = copy;
   }
   const instantiated = (await WebAssembly.instantiate(

@@ -1,3 +1,4 @@
+import vm from "node:vm";
 import { describe, expect, it } from "vitest";
 import { DuskError, ERROR_CODES, isDuskError, rpcError, toDuskError } from "./errors.js";
 import {
@@ -167,6 +168,9 @@ describe("values & codecs", () => {
     expect(isHexString("abc")).toBe(false);
     expect(bytesToHex(hexToBytes("0x01ff"))).toBe("01ff");
     expect(bytesToHex(toBytes([0, 255]))).toBe("00ff");
+    expect(bytesToHex(vm.runInNewContext("new Uint8Array([1, 255]).buffer"))).toBe("01ff");
+    expect(bytesToHex(vm.runInNewContext("new Uint8Array([1, 255])"))).toBe("01ff");
+    expect([...toBytes(vm.runInNewContext("new Uint8Array([1, 255]).buffer"))]).toEqual([1, 255]);
     expect(() => bytesToHex([256])).toThrow(RangeError);
     expect(() => bytesToHex([-1])).toThrow(RangeError);
     expect(() => bytesToHex([1.5])).toThrow(RangeError);
