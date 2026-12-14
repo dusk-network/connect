@@ -1,6 +1,8 @@
+/// <reference types="vite/client" />
+import driverUrl from "../examples/schema-explorer/data_driver.wasm?url&inline";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDuskApp, createDuskContract } from "./contract.js";
-import { createDriverCache, encodeDriverJson, type DuskDataDriver } from "./driver.js";
+import { createDriverCache, encodeDriverJson, fetchWasmDataDriver, loadWasmDataDriver, type DuskDataDriver } from "./driver.js";
 import { createDuskNodeClient } from "./node.js";
 import { createDuskWallet } from "./wallet.js";
 import { hexToAccount } from "./values.js";
@@ -160,6 +162,43 @@ describe("node, driver cache, and contract/app architecture", () => {
       hash: SAMPLE_TX_HASH,
       error: "Out of gas",
     });
+  });
+
+  it("verifies the actual driver before instantiation and isolates cache entries by pin", async () => {
+    const url = "driver.wasm";
+    const bytes = await (await globalThis.fetch(driverUrl)).arrayBuffer();
+    const sha256 = "8e414705a13359da1954533dffdacfbb481f6119bc1089c8827f088d386bb3a0";
+    const fetch = vi.fn(async () => new Response(bytes));
+    const cache = createDriverCache();
+    const instantiate = vi.spyOn(WebAssembly, "instantiate");
+    const unpinned = await cache.get(url, { fetch });
+    const correct = cache.get(url, { fetch, sha256 });
+    expect(cache.get(url, { fetch, sha256: sha256.toUpperCase() })).toBe(correct);
+    const pinned = await correct;
+    expect(pinned).not.toBe(unpinned);
+    expect(pinned.getVersion()).toBe(unpinned.getVersion());
+    expect(pinned.getSchema()).toBeInstanceOf(Object);
+    const input = pinned.encodeInputFn("past_total_supply", "42");
+    expect([...input]).toEqual([42, 0, 0, 0, 0, 0, 0, 0]);
+    expect(pinned.decodeInputFn("past_total_supply", input)).toBe(42);
+    expect(pinned.decodeOutputFn("past_total_supply", input)).toBe("42");
+    expect(() => pinned.encodeInputFn("no_fn", "null")).toThrow(/unknown fn/);
+    for (const bad of [null, "", false, "f".repeat(63)]) {
+      await expect(cache.get(url, { fetch, sha256: bad as string })).rejects.toThrow(TypeError);
+    }
+    expect(fetch).toHaveBeenCalledTimes(2);
+    for (let retry = 0; retry < 2; retry++) {
+      await expect(cache.get(url, { fetch, sha256: "0".repeat(64) })).rejects.toThrow("SHA-256 mismatch");
+    }
+    expect(fetch).toHaveBeenCalledTimes(4);
+    const invalid = { sha256: "f".repeat(64) };
+    await expect(loadWasmDataDriver(bytes, invalid)).rejects.toThrow("SHA-256 mismatch");
+    await expect(fetchWasmDataDriver(url, { ...invalid, fetch })).rejects.toThrow("SHA-256 mismatch");
+    vi.stubGlobal("crypto", undefined);
+    await expect(cache.get("other.wasm", { fetch, sha256 })).rejects.toThrow();
+    expect(instantiate).toHaveBeenCalledTimes(2);
+    expect(await cache.get(url, { fetch })).toBe(unpinned);
+    expect(await cache.get(url, { fetch, sha256 })).toBe(pinned);
   });
 
   it("pins Bug #1 & Bug #2: driver cache evicts transient 503 failures and encodeDriverJson writes bare bigints", async () => {

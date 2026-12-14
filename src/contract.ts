@@ -66,13 +66,7 @@ export type DuskContract = Readonly<{
 }>;
 
 /** Preset contract definition for {@link createDuskApp}. */
-export type DuskContractPreset = Readonly<{
-  contractId: ByteLike;
-  driver?: DuskDataDriver;
-  driverUrl?: string;
-  chain?: SwitchChainParams;
-  defaultWrite?: Omit<ContractWriteOptions, "chain" | "expected" | "autoConnect">;
-}>;
+export type DuskContractPreset = Readonly<Omit<CreateDuskContractOptions, "driverCache" | "node" | "wallet" | "fetch">>;
 
 /** Options for {@link createDuskApp}. */
 export type CreateDuskAppOptions<
@@ -92,11 +86,7 @@ export type DuskApp<
   readonly node: DuskNodeClient;
   readonly wallet: DuskWallet;
   readonly drivers: DuskDriverCache;
-  contract(
-    target:
-      | keyof TContracts
-      | (Omit<CreateDuskContractOptions, "node" | "wallet" | "driverCache" | "fetch">)
-  ): DuskContract;
+  contract(target: keyof TContracts | DuskContractPreset): DuskContract;
   preloadDrivers(): Promise<void>;
   destroy(): void;
 }>;

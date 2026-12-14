@@ -7,6 +7,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- Popup v1 parsing now reports a typed `reasonCode`. Wallet responders can check opener origins with `isAllowedOpenerOrigin`.
+- WASM loads and driver cache lookups support an optional SHA-256 pin.
+
+### Changed
+
+- Signing and sending share context checks across typed calls and `request()`. A nested signing `params.expected` now becomes the RPC context, and conflicting pins fail before dispatch.
+
 ### Fixed
 
 - Fixed `parsePopupEnvelope` throwing a `TypeError` instead of returning `{ ok: false }` when `REQ.method` is an object.

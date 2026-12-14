@@ -1,4 +1,4 @@
-import { invalidParams } from "./errors.js";
+import { invalidParams, plainRecord } from "./errors.js";
 import type {
   AccountId,
   ByteLike,
@@ -27,13 +27,19 @@ const MAX_ACCOUNT_CHARS = 132;
 // Canonical .dusk spelling: root + up to 3 subname labels, 1..63 lowercase ASCII letters/digits/inner hyphens.
 const DUSK_NAME_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){1,4}dusk$/;
 
-/** RPC methods that run in a pinned {@link ExpectedContext}. */
-export const PINNABLE_METHODS: ReadonlySet<string> = new Set([
-  "dusk_sendTransaction",
-  "dusk_signMessage",
-  "dusk_signTypedData",
-  "dusk_signAuth",
-]);
+/** Shared method policy for wallet and popup dispatch. Unknown RPCs pass through unchanged. */
+export const RPC = {
+  balance: "dusk_getPublicBalance",
+  gas: "dusk_estimateGas",
+  send: "dusk_sendTransaction",
+  message: "dusk_signMessage",
+  typedData: "dusk_signTypedData",
+  auth: "dusk_signAuth",
+  asset: "dusk_watchAsset",
+  payment: "dusk_openPaymentLink",
+} as const;
+
+export const PINNABLE_METHODS: ReadonlySet<string> = new Set([RPC.send, RPC.message, RPC.typedData, RPC.auth]);
 
 /** Trim `value`, or return `""` when it is not a string. */
 export function trimmed(value: unknown): string {
@@ -76,12 +82,7 @@ export function hexToBytes(hex: string): Uint8Array {
 
 /** Encode bytes into a lowercase hex string without `0x`. */
 export function bytesToHex(bytes: ArrayBuffer | Uint8Array | readonly number[]): string {
-  const b =
-    bytes instanceof Uint8Array
-      ? bytes
-      : Array.isArray(bytes)
-        ? arrayToUint8Array(bytes)
-        : new Uint8Array(bytes as ArrayBuffer);
+  const b = bytes instanceof Uint8Array ? bytes : toBytes(bytes);
   let out = "";
   for (let i = 0; i < b.length; i++) {
     out += (b[i] ?? 0).toString(16).padStart(2, "0");
@@ -131,13 +132,8 @@ export function normalizeTxHash(hash: string): TxHash {
 /** Normalize a CAIP-2 Dusk chain ID (`dusk:<digits>`), or return `null` if invalid. */
 export function normalizeChainId(value: unknown): ChainId | null {
   if (typeof value !== "string") return null;
-  const s = value.trim();
-  const idx = s.indexOf(":");
-  if (idx <= 0) return null;
-  const ns = s.slice(0, idx).toLowerCase();
-  const ref = s.slice(idx + 1);
-  if (ns !== "dusk" || !/^\d+$/.test(ref)) return null;
-  return `${ns}:${ref}`;
+  const id = value.trim().toLowerCase();
+  return /^dusk:\d+$/.test(id) ? id : null;
 }
 
 /** Accept HTTPS, or loopback HTTP (`localhost`, `127.*`, `[::1]`), without credentials, query, or fragment. */
@@ -261,17 +257,11 @@ export function formatLuxShort(luxValue: LuxString | bigint | number, maxDecimal
 
 /** Validate and parse an unsigned 64-bit integer string/bigint/safe-number into a canonical Lux string. */
 export function normalizeU64String(raw: unknown, label = "value"): LuxString {
-  let text: string;
-  if (typeof raw === "bigint") {
-    text = raw.toString();
-  } else if (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0) {
-    text = String(raw);
-  } else if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
-    text = raw.trim();
-  } else {
+  if (typeof raw !== "bigint" && !(typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0)
+    && !(typeof raw === "string" && /^\d+$/.test(raw.trim()))) {
     throw invalidParams(`${label} must be an unsigned 64-bit integer`);
   }
-  const n = BigInt(text);
+  const n = BigInt(raw);
   if (n < 0n || n > MAX_U64) throw invalidParams(`${label} is out of u64 range`);
   return n.toString();
 }
@@ -299,8 +289,8 @@ export function normalizeGasPrice(raw: Record<string, unknown>): GasPriceStats {
 
 /** Normalize a wire profile object, validating canonical `.dusk` names and freezing the result. */
 export function normalizeProfile(raw: unknown, index = 0): DuskProfile | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const rec = raw as Record<string, unknown>;
+  const rec = plainRecord(raw);
+  if (!rec) return null;
   const account = trimmed(rec.account);
   if (!account) return null;
   const shieldedAddress = trimmed(rec.shieldedAddress);
@@ -315,13 +305,14 @@ export function normalizeProfile(raw: unknown, index = 0): DuskProfile | null {
 
 /** Normalize a wire profile list into frozen {@link DuskProfile} entries. */
 export function normalizeProfiles(raw: unknown): readonly DuskProfile[] {
-  if (!Array.isArray(raw)) return Object.freeze([]);
-  const out: DuskProfile[] = [];
-  for (let i = 0; i < raw.length; i++) {
-    const profile = normalizeProfile(raw[i], i);
-    if (profile) out.push(profile);
+  const profiles: DuskProfile[] = [];
+  if (Array.isArray(raw)) {
+    for (let i = 0; i < raw.length; i++) {
+      const profile = normalizeProfile(raw[i], i);
+      if (profile) profiles.push(profile);
+    }
   }
-  return Object.freeze(out);
+  return Object.freeze(profiles);
 }
 
 /** Build a frozen {@link DuskNetwork} from untrusted chain/node fields, or `null` when chainId is absent. */
@@ -343,19 +334,18 @@ export function normalizeNetwork(input: {
 }
 
 /** Normalize and validate an optional {@link ExpectedContext}. */
-export function normalizeExpectedContext(raw: ExpectedContext | undefined): ExpectedContext | undefined {
+export function normalizeExpectedContext(raw: unknown): ExpectedContext | undefined {
   if (raw === undefined) return undefined;
-  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
-    throw invalidParams("expected must be an object with optional chainId and account");
-  }
+  const context = plainRecord(raw);
+  if (!context) throw invalidParams("expected must be an object with optional chainId and account");
   const out: { chainId?: ChainId; account?: AccountId } = {};
-  if (raw.chainId !== undefined) {
-    const cid = normalizeChainId(raw.chainId);
-    if (!cid) throw invalidParams(`Invalid expected.chainId: ${String(raw.chainId)}`);
+  if (context.chainId !== undefined) {
+    const cid = normalizeChainId(context.chainId);
+    if (!cid) throw invalidParams("Invalid expected.chainId");
     out.chainId = cid;
   }
-  if (raw.account !== undefined) {
-    const acct = trimmed(raw.account);
+  if (context.account !== undefined) {
+    const acct = trimmed(context.account);
     if (!acct) throw invalidParams("expected.account must be a non-empty string");
     out.account = acct;
   }
@@ -374,16 +364,14 @@ export function normalizeTransactionParams(params: SendTransactionParams): Recor
     throw invalidParams('Transaction privacy must be "public" or "shielded"');
   }
 
-  const out: Record<string, unknown> = {
-    kind: params.kind,
-    privacy: params.privacy,
-  };
-
+  const out: Record<string, unknown> = { kind: params.kind, privacy: params.privacy };
   if (params.gas !== undefined) {
     const gas: Record<string, string> = {};
-    if (params.gas.limit !== undefined) gas.limit = normalizeU64String(params.gas.limit, "gas.limit");
-    if (params.gas.price !== undefined) gas.price = normalizeU64String(params.gas.price, "gas.price");
-    if (Object.keys(gas).length > 0) out.gas = gas;
+    for (const key of ["limit", "price"] as const) {
+      const value = params.gas[key];
+      if (value !== undefined) gas[key] = normalizeU64String(value, `gas.${key}`);
+    }
+    if (Object.keys(gas).length) out.gas = gas;
   }
 
   if (params.kind === "transfer") {
@@ -400,23 +388,48 @@ export function normalizeTransactionParams(params: SendTransactionParams): Recor
     throw invalidParams("memo is not allowed for contract_call");
   }
 
-  try {
-    out.contractId = normalizeContractId(params.contractId);
-  } catch (err) {
-    throw invalidParams(err instanceof Error ? err.message : "Invalid contractId", err);
-  }
+  out.contractId = validatedContractId(params.contractId);
   const fnName = trimmed(params.fnName);
   if (!fnName) throw invalidParams("contract_call requires a non-empty fnName");
   out.fnName = fnName;
-  if (params.fnArgs !== undefined) {
-    try {
-      out.fnArgs = `0x${bytesToHex(toBytes(params.fnArgs))}`;
-    } catch (err) {
-      throw invalidParams(err instanceof Error ? err.message : "Invalid fnArgs", err);
-    }
+  if (params.fnArgs !== undefined) out.fnArgs = wireBytes(params.fnArgs);
+  for (const key of ["amount", "deposit"] as const) {
+    if (params[key] !== undefined) out[key] = normalizeU64String(params[key], key);
   }
-  if (params.amount !== undefined) out.amount = normalizeU64String(params.amount, "amount");
-  if (params.deposit !== undefined) out.deposit = normalizeU64String(params.deposit, "deposit");
   if (params.display !== undefined) out.display = params.display;
   return out;
+}
+
+function validatedContractId(value: unknown): ContractId {
+  try {
+    return normalizeContractId(value as ByteLike);
+  } catch (err) {
+    throw invalidParams(err instanceof Error ? err.message : "Invalid contractId", err);
+  }
+}
+
+function wireBytes(value: unknown): string {
+  try {
+    return `0x${bytesToHex(toBytes(value))}`;
+  } catch (err) {
+    throw invalidParams(err instanceof Error ? err.message : "Invalid bytes", err);
+  }
+}
+
+/** Canonical JSON encoding shared by typed wallet calls and the popup transport. */
+export function normalizeWalletParams(method: string, params: unknown): unknown {
+  if (method === RPC.send) return normalizeTransactionParams(params as SendTransactionParams);
+  const raw = plainRecord(params);
+  if (method === RPC.message && raw && raw.message !== undefined && typeof raw.message !== "string") {
+    return { ...raw, message: wireBytes(raw.message) };
+  }
+  if (method === RPC.asset) {
+    const options = plainRecord(raw?.options);
+    if (!options) throw invalidParams("dusk_watchAsset requires { type, options }");
+    const contractId = validatedContractId(options.contractId);
+    const next: Record<string, unknown> = { ...options, contractId };
+    if (typeof next.tokenId === "bigint") next.tokenId = next.tokenId.toString();
+    return { ...raw, options: next };
+  }
+  return params;
 }

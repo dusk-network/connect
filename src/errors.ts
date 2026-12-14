@@ -1,15 +1,4 @@
-/** Standard Dusk/EIP-1193/JSON-RPC error codes. */
-export const ERROR_CODES: Readonly<{
-  USER_REJECTED: 4001;
-  UNAUTHORIZED: 4100;
-  UNSUPPORTED: 4200;
-  DISCONNECTED: 4900;
-  CHAIN_DISCONNECTED: 4901;
-  REQUEST_PENDING: -32002;
-  INVALID_PARAMS: -32602;
-  METHOD_NOT_FOUND: -32601;
-  INTERNAL: -32603;
-}> = Object.freeze({
+const codes = {
   USER_REJECTED: 4001,
   UNAUTHORIZED: 4100,
   UNSUPPORTED: 4200,
@@ -19,7 +8,9 @@ export const ERROR_CODES: Readonly<{
   INVALID_PARAMS: -32602,
   METHOD_NOT_FOUND: -32601,
   INTERNAL: -32603,
-});
+} as const;
+/** Standard Dusk/EIP-1193/JSON-RPC error codes. */
+export const ERROR_CODES: typeof codes = Object.freeze(codes);
 
 /** Semantic classification of every error raised or normalized by `@dusk/connect`. */
 export type DuskErrorReason =
@@ -88,6 +79,16 @@ const DATA_REASON_MAP: Readonly<Record<string, DuskErrorReason>> = Object.freeze
   request_timeout: "timeout",
 });
 
+/** These wire rejection codes prove that no transaction was submitted. */
+export const REJECTION_CODES: ReadonlyMap<number, DuskErrorReason> = new Map<number, DuskErrorReason>([
+  [ERROR_CODES.USER_REJECTED, "user_rejected"],
+  [ERROR_CODES.UNAUTHORIZED, "unauthorized"],
+  [ERROR_CODES.UNSUPPORTED, "unsupported"],
+  [ERROR_CODES.METHOD_NOT_FOUND, "unsupported"],
+  [ERROR_CODES.REQUEST_PENDING, "request_pending"],
+  [ERROR_CODES.INVALID_PARAMS, "invalid_params"],
+]);
+
 function inferReason(code: number | undefined, data: unknown, fallback: DuskErrorReason): DuskErrorReason {
   const rec = plainRecord(data);
   if (rec?.sent === "unknown") return "outcome_unknown";
@@ -95,24 +96,8 @@ function inferReason(code: number | undefined, data: unknown, fallback: DuskErro
     const mapped = DATA_REASON_MAP[rec.reason];
     if (mapped) return mapped;
   }
-  switch (code) {
-    case ERROR_CODES.USER_REJECTED:
-      return "user_rejected";
-    case ERROR_CODES.UNAUTHORIZED:
-      return "unauthorized";
-    case ERROR_CODES.UNSUPPORTED:
-    case ERROR_CODES.METHOD_NOT_FOUND:
-      return "unsupported";
-    case ERROR_CODES.REQUEST_PENDING:
-      return "request_pending";
-    case ERROR_CODES.INVALID_PARAMS:
-      return "invalid_params";
-    case ERROR_CODES.DISCONNECTED:
-    case ERROR_CODES.CHAIN_DISCONNECTED:
-      return "disconnected";
-    default:
-      return fallback;
-  }
+  if (code === ERROR_CODES.DISCONNECTED || code === ERROR_CODES.CHAIN_DISCONNECTED) return "disconnected";
+  return code === undefined ? fallback : REJECTION_CODES.get(code) ?? fallback;
 }
 
 /** Safe default guidance whenever transaction broadcast status is uncertain. */
