@@ -4,6 +4,7 @@ import type {
   DuskProviderInfo,
   DuskProviderTransport,
 } from "./types.js";
+import { trimmed } from "./values.js";
 
 /** Window event name dApps dispatch to request Dusk provider announcements. */
 export const DUSK_REQUEST_PROVIDER_EVENT = "dusk:requestProvider";
@@ -36,10 +37,12 @@ export type RequestDuskProvidersOptions = {
   signal?: AbortSignal;
 };
 
+/** Provider metadata as announced on `window`, where `transport` may be missing. */
+type AnnouncedInfo = Omit<DuskProviderInfo, "transport"> & { transport?: DuskProviderTransport };
+type AnnouncedDetail = { info: AnnouncedInfo; provider: DuskProvider };
+
 /** Callback invoked for each valid announced provider. */
 export type DuskProviderDiscoveryListener = (detail: DuskProviderDetail) => void;
-
-const trim = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 
 /** Return true when `value` implements the minimal {@link DuskProvider} interface. */
 export function isDuskProvider(value: unknown): value is DuskProvider {
@@ -54,24 +57,19 @@ export function isDuskProvider(value: unknown): value is DuskProvider {
 }
 
 /** Return true when `value` has required Dusk provider metadata fields. */
-export function isDuskProviderInfo(value: unknown): value is Omit<DuskProviderInfo, "transport"> & {
-  transport?: DuskProviderTransport;
-} {
+export function isDuskProviderInfo(value: unknown): value is AnnouncedInfo {
   if (!value || typeof value !== "object") return false;
   const info = value as Record<string, unknown>;
   return (
-    trim(info.uuid).length > 0 &&
-    trim(info.name).length > 0 &&
+    trimmed(info.uuid).length > 0 &&
+    trimmed(info.name).length > 0 &&
     typeof info.icon === "string" &&
-    trim(info.rdns).length > 0
+    trimmed(info.rdns).length > 0
   );
 }
 
 /** Return true when `value` pairs valid metadata with a {@link DuskProvider}. */
-export function isDuskProviderDetail(value: unknown): value is {
-  info: Omit<DuskProviderInfo, "transport"> & { transport?: DuskProviderTransport };
-  provider: DuskProvider;
-} {
+export function isDuskProviderDetail(value: unknown): value is AnnouncedDetail {
   if (!value || typeof value !== "object") return false;
   const d = value as Record<string, unknown>;
   return isDuskProviderInfo(d.info) && isDuskProvider(d.provider);
@@ -79,49 +77,26 @@ export function isDuskProviderDetail(value: unknown): value is {
 
 /** Normalize provider metadata into a frozen {@link DuskProviderInfo}. */
 export function normalizeDuskProviderInfo(
-  info: Omit<DuskProviderInfo, "transport"> & { transport?: DuskProviderTransport },
+  info: AnnouncedInfo,
   fallbackTransport: DuskProviderTransport = "extension"
 ): DuskProviderInfo {
   const transport = isDuskProviderTransport(info.transport) ? info.transport : fallbackTransport;
   return Object.freeze({
-    uuid: trim(info.uuid),
-    name: trim(info.name),
+    uuid: trimmed(info.uuid),
+    name: trimmed(info.name),
     icon: String(info.icon ?? ""),
-    rdns: trim(info.rdns).toLowerCase(),
+    rdns: trimmed(info.rdns).toLowerCase(),
     transport,
   });
 }
 
 /** Normalize a full provider discovery payload. */
 export function normalizeDuskProviderDetail(
-  detail: {
-    info: Omit<DuskProviderInfo, "transport"> & { transport?: DuskProviderTransport };
-    provider: DuskProvider;
-  },
+  detail: AnnouncedDetail,
   fallbackTransport: DuskProviderTransport = "extension"
 ): DuskProviderDetail {
   return Object.freeze({
     info: normalizeDuskProviderInfo(detail.info, fallbackTransport),
-    provider: detail.provider,
-  });
-}
-
-/**
- * Untrusted window announcements always receive `transport: "extension"`.
- * Extensions cannot spoof `"web"`, `"mobile"`, or `"custom"` transports.
- */
-function sanitizeAnnouncedDetail(detail: {
-  info: Omit<DuskProviderInfo, "transport"> & { transport?: DuskProviderTransport };
-  provider: DuskProvider;
-}): DuskProviderDetail {
-  return Object.freeze({
-    info: Object.freeze({
-      uuid: trim(detail.info.uuid),
-      name: trim(detail.info.name),
-      icon: String(detail.info.icon ?? ""),
-      rdns: trim(detail.info.rdns).toLowerCase(),
-      transport: "extension" as const,
-    }),
     provider: detail.provider,
   });
 }
@@ -147,29 +122,26 @@ export function requestDuskProviders(
   const timeoutMs = Math.max(0, opts.timeoutMs ?? 40);
 
   return new Promise((resolve) => {
+    if (opts.signal?.aborted) {
+      resolve([]);
+      return;
+    }
     const byId = new Map<string, DuskProviderDetail>();
     let timer = 0;
+    const unsubscribe = subscribeDuskProviders(
+      (detail) => {
+        if (!byId.has(detail.info.uuid)) byId.set(detail.info.uuid, detail);
+      },
+      { requestOnStart: false }
+    );
 
     const finish = () => {
-      window.removeEventListener(DUSK_ANNOUNCE_PROVIDER_EVENT, onAnnounce as EventListener);
-      if (timer) window.clearTimeout(timer);
+      unsubscribe();
+      window.clearTimeout(timer);
       opts.signal?.removeEventListener("abort", finish);
       resolve([...byId.values()].sort((a, b) => a.info.name.localeCompare(b.info.name)));
     };
 
-    const onAnnounce = (event: Event) => {
-      const detail = (event as CustomEvent<unknown>).detail;
-      if (!isDuskProviderDetail(detail)) return;
-      const sanitized = sanitizeAnnouncedDetail(detail);
-      if (!byId.has(sanitized.info.uuid)) byId.set(sanitized.info.uuid, sanitized);
-    };
-
-    if (opts.signal?.aborted) {
-      finish();
-      return;
-    }
-
-    window.addEventListener(DUSK_ANNOUNCE_PROVIDER_EVENT, onAnnounce as EventListener);
     opts.signal?.addEventListener("abort", finish, { once: true });
     window.dispatchEvent(new Event(DUSK_REQUEST_PROVIDER_EVENT));
 
@@ -181,7 +153,12 @@ export function requestDuskProviders(
   });
 }
 
-/** Subscribe to future Dusk extension provider announcements on `window`. */
+/**
+ * Subscribe to future Dusk extension provider announcements on `window`.
+ *
+ * Announcements are untrusted and always receive `transport: "extension"`, so extensions
+ * cannot spoof `"web"`, `"mobile"`, or `"custom"` transports.
+ */
 export function subscribeDuskProviders(
   listener: DuskProviderDiscoveryListener,
   options: { requestOnStart?: boolean } = {}
@@ -191,7 +168,11 @@ export function subscribeDuskProviders(
   const onAnnounce = (event: Event) => {
     const detail = (event as CustomEvent<unknown>).detail;
     if (!isDuskProviderDetail(detail)) return;
-    listener(sanitizeAnnouncedDetail(detail));
+    const info = Object.freeze({
+      ...normalizeDuskProviderInfo(detail.info),
+      transport: "extension" as const,
+    });
+    listener(Object.freeze({ info, provider: detail.provider }));
   };
 
   window.addEventListener(DUSK_ANNOUNCE_PROVIDER_EVENT, onAnnounce as EventListener);

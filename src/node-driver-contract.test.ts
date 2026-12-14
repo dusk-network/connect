@@ -391,7 +391,10 @@ describe("node, driver cache, and contract/app architecture", () => {
           wEns.selectProvider("ens-b");
           return res;
         });
-        await expect(cEns.write("ping")).rejects.toMatchObject({ reason: "provider_changed" });
+        await expect(cEns.write("ping")).rejects.toMatchObject({
+          reason: "provider_changed",
+          message: "Wallet provider changed while switching network",
+        });
         spy.mockRestore();
       } else if (mode === "disconnect") {
         const origEnsure = wEns.ensureChain.bind(wEns);
@@ -401,10 +404,16 @@ describe("node, driver cache, and contract/app architecture", () => {
           p1.emit("disconnect");
           return res;
         });
-        await expect(cEns.write("ping")).rejects.toMatchObject({ reason: "session_changed" });
+        await expect(cEns.write("ping")).rejects.toMatchObject({
+          reason: "session_changed",
+          message: "Wallet disconnected or locked while switching network",
+        });
         spy.mockRestore();
       } else {
-        await expect(cEns.write("ping")).rejects.toMatchObject({ reason: "context_changed" });
+        await expect(cEns.write("ping")).rejects.toMatchObject({
+          reason: "context_changed",
+          message: "Connected wallet account changed while switching network",
+        });
       }
       expect(p1.calls.filter((c) => c.method === "dusk_sendTransaction")).toHaveLength(0);
       expect(p2.calls.filter((c) => c.method === "dusk_sendTransaction")).toHaveLength(0);

@@ -4,7 +4,7 @@ import {
   type DuskDataDriver,
   type DuskDriverCache,
 } from "./driver.js";
-import { DuskError, ERROR_CODES, toDuskError } from "./errors.js";
+import { DuskError, ERROR_CODES, asNotSent, changedError, invalidParams, toDuskError } from "./errors.js";
 import { createDuskNodeClient, type ContractCallOptions, type DuskNodeClient } from "./node.js";
 import type {
   ByteLike,
@@ -108,11 +108,10 @@ export function createDuskContract(opts: CreateDuskContractOptions): DuskContrac
     throw new TypeError("createDuskContract requires either `driver` or `driverUrl`");
   }
   const cache = opts.driverCache ?? createDriverCache();
+  const fetchOpt = opts.fetch ? { fetch: opts.fetch } : undefined;
 
-  const loadDriver = (): Promise<DuskDataDriver> => {
-    if (opts.driver) return Promise.resolve(opts.driver);
-    return cache.get(opts.driverUrl!, opts.fetch ? { fetch: opts.fetch } : undefined);
-  };
+  const loadDriver = (): Promise<DuskDataDriver> =>
+    opts.driver ? Promise.resolve(opts.driver) : cache.get(opts.driverUrl!, fetchOpt);
 
   const encode = async (fnName: string, args?: unknown): Promise<Uint8Array> => {
     const driver = await loadDriver();
@@ -169,17 +168,9 @@ export function createDuskContract(opts: CreateDuskContractOptions): DuskContrac
         });
       }
 
-      if (wallet.state.session.status !== "connected") {
-        if (writeOpts.autoConnect) {
-          await wallet.connect();
-        } else {
-          throw new DuskError("unauthorized", "Wallet must be connected before writing to a contract", {
-            code: ERROR_CODES.UNAUTHORIZED,
-            submission: "not_sent",
-          });
-        }
+      if (wallet.state.session.status !== "connected" && writeOpts.autoConnect) {
+        await wallet.connect();
       }
-
       if (wallet.state.session.status !== "connected") {
         throw new DuskError("unauthorized", "Wallet must be connected before writing to a contract", {
           code: ERROR_CODES.UNAUTHORIZED,
@@ -188,35 +179,30 @@ export function createDuskContract(opts: CreateDuskContractOptions): DuskContrac
       }
 
       const startProvider = wallet.provider;
-      const startProviderUuid = wallet.state.selectedProvider?.uuid ?? null;
+      const startProviderUuid = wallet.state.selectedProvider?.uuid;
       const startAccount = wallet.state.session.profile.account;
+      /** Require the starting provider, session, and account; returns the session's current network. */
+      const requireSameWallet = (during: string): DuskNetwork | null => {
+        const { session, selectedProvider } = wallet.state;
+        if (wallet.provider !== startProvider || selectedProvider?.uuid !== startProviderUuid) {
+          throw new DuskError("provider_changed", `Wallet provider changed while ${during}`, {
+            submission: "not_sent",
+          });
+        }
+        if (session.status !== "connected") {
+          throw changedError("session_changed", `Wallet disconnected or locked while ${during}`, "not_sent");
+        }
+        if (session.profile.account !== startAccount) {
+          throw changedError("context_changed", `Connected wallet account changed while ${during}`, "not_sent");
+        }
+        return session.network;
+      };
 
       const targetChain = writeOpts.chain ?? opts.chain;
       activeNetwork = wallet.state.session.network;
       if (targetChain) {
         activeNetwork = await wallet.ensureChain(targetChain);
-        if (
-          wallet.provider !== startProvider ||
-          (wallet.state.selectedProvider?.uuid ?? null) !== startProviderUuid
-        ) {
-          throw new DuskError("provider_changed", "Wallet provider changed while switching network", {
-            submission: "not_sent",
-          });
-        }
-        if (wallet.state.session.status !== "connected") {
-          throw new DuskError("session_changed", "Wallet disconnected or locked while switching network", {
-            code: ERROR_CODES.DISCONNECTED,
-            data: { reason: "session_changed" },
-            submission: "not_sent",
-          });
-        }
-        if (wallet.state.session.profile.account !== startAccount) {
-          throw new DuskError("context_changed", "Connected wallet account changed while switching network", {
-            code: ERROR_CODES.DISCONNECTED,
-            data: { reason: "context_changed" },
-            submission: "not_sent",
-          });
-        }
+        requireSameWallet("switching network");
       }
 
       const explicitExpected = normalizeExpectedContext(writeOpts.expected);
@@ -234,45 +220,16 @@ export function createDuskContract(opts: CreateDuskContractOptions): DuskContrac
       // Re-verify provider & session continuity immediately before dispatching to the wallet.
       // Once sendTransaction() is dispatched, completed hashes are always returned even if
       // selection changes while awaiting approval.
-      if (
-        wallet.provider !== startProvider ||
-        (wallet.state.selectedProvider?.uuid ?? null) !== startProviderUuid
-      ) {
-        throw new DuskError("provider_changed", "Wallet provider changed while preparing transaction", {
-          submission: "not_sent",
-        });
-      }
-      if (wallet.state.session.status !== "connected") {
-        throw new DuskError("session_changed", "Wallet disconnected or locked while preparing transaction", {
-          code: ERROR_CODES.DISCONNECTED,
-          data: { reason: "session_changed" },
-          submission: "not_sent",
-        });
-      }
-      if (wallet.state.session.profile.account !== startAccount) {
-        throw new DuskError("context_changed", "Connected wallet account changed while preparing transaction", {
-          code: ERROR_CODES.DISCONNECTED,
-          data: { reason: "context_changed" },
-          submission: "not_sent",
-        });
-      }
-      const currentChainId = wallet.state.session.network?.chainId ?? null;
+      const currentChainId = requireSameWallet("preparing transaction")?.chainId;
       if (activeNetwork && currentChainId !== activeNetwork.chainId) {
-        throw new DuskError(
+        throw changedError(
           "context_changed",
           `Wallet is on ${currentChainId ?? "an unknown network"}, expected ${activeNetwork.chainId}`,
-          { code: ERROR_CODES.DISCONNECTED, data: { reason: "context_changed" }, submission: "not_sent" }
+          "not_sent"
         );
       }
     } catch (err) {
-      const dErr = toDuskError(err);
-      if (dErr.submission) throw dErr;
-      throw new DuskError(dErr.reason, dErr.message, {
-        ...(dErr.code !== undefined ? { code: dErr.code } : {}),
-        ...(dErr.data !== undefined ? { data: dErr.data } : {}),
-        submission: "not_sent",
-        cause: dErr,
-      });
+      throw asNotSent(toDuskError(err));
     }
 
     const sent = await wallet!.sendTransaction(txParams);
@@ -280,10 +237,7 @@ export function createDuskContract(opts: CreateDuskContractOptions): DuskContrac
     const waitNode =
       opts.node ??
       (activeNetwork?.nodeUrl
-        ? createDuskNodeClient({
-            baseUrl: activeNetwork.nodeUrl,
-            ...(opts.fetch ? { fetch: opts.fetch } : {}),
-          })
+        ? createDuskNodeClient({ baseUrl: activeNetwork.nodeUrl, ...fetchOpt })
         : null);
 
     return Object.freeze({
@@ -323,15 +277,13 @@ export function createDuskContract(opts: CreateDuskContractOptions): DuskContrac
 export function createDuskApp<
   TContracts extends Record<string, DuskContractPreset> = Record<string, DuskContractPreset>,
 >(opts: CreateDuskAppOptions<TContracts>): DuskApp<TContracts> {
-  const node = createDuskNodeClient({
-    baseUrl: opts.nodeUrl,
-    ...(opts.fetch ? { fetch: opts.fetch } : {}),
-  });
+  const fetchOpt = opts.fetch ? { fetch: opts.fetch } : undefined;
+  const node = createDuskNodeClient({ baseUrl: opts.nodeUrl, ...fetchOpt });
   const ownsWallet = !(opts.wallet && typeof (opts.wallet as DuskWallet).subscribe === "function");
   const wallet = ownsWallet
     ? createDuskWallet({
         nodeUrl: node.baseUrl,
-        ...(opts.fetch ? { fetch: opts.fetch } : {}),
+        ...fetchOpt,
         ...(opts.wallet as DuskWalletOptions | undefined),
       })
     : (opts.wallet as DuskWallet);
@@ -344,18 +296,8 @@ export function createDuskApp<
         ? presets[target as keyof TContracts]
         : target
     ) as CreateDuskContractOptions | undefined;
-    if (!def) {
-      throw new DuskError("invalid_params", `Unknown contract preset: ${String(target)}`, {
-        code: ERROR_CODES.INVALID_PARAMS,
-      });
-    }
-    return createDuskContract({
-      ...def,
-      node,
-      wallet,
-      driverCache: drivers,
-      ...(opts.fetch ? { fetch: opts.fetch } : {}),
-    });
+    if (!def) throw invalidParams(`Unknown contract preset: ${String(target)}`);
+    return createDuskContract({ ...def, node, wallet, driverCache: drivers, ...fetchOpt });
   };
 
   const preloadDrivers = async (): Promise<void> => {
@@ -363,9 +305,7 @@ export function createDuskApp<
     for (const def of Object.values(presets)) {
       if (def.driverUrl) urls.add(def.driverUrl);
     }
-    await Promise.all(
-      [...urls].map((url) => drivers.get(url, opts.fetch ? { fetch: opts.fetch } : undefined))
-    );
+    await Promise.all([...urls].map((url) => drivers.get(url, fetchOpt)));
   };
 
   const destroy = (): void => {

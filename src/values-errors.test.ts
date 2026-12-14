@@ -192,6 +192,32 @@ describe("errors", () => {
     expect(normalized.cause).toBe(raw);
     expect(toDuskError(normalized)).toBe(normalized);
   });
+
+  it("toDuskError handles null-prototype objects and ignores inherited Object.prototype reason keys", () => {
+    const bare = Object.create(null);
+    const normBare = toDuskError(bare);
+    expect(normBare).toBeInstanceOf(DuskError);
+    expect(normBare.reason).toBe("internal");
+    expect(normBare.message).toBe("Unknown Dusk wallet error");
+
+    const protoPoison = { code: 4900, message: "Odd reason", data: { reason: "constructor" } };
+    const normProto = toDuskError(protoPoison);
+    expect(normProto.reason).toBe("disconnected");
+    expect(typeof normProto.reason).toBe("string");
+
+    // Lazy string coercion: custom toString() is NOT invoked when a valid message already exists.
+    let toStringCalls = 0;
+    const withMsg = {
+      message: "Keep this message",
+      toString() {
+        toStringCalls += 1;
+        return "mutated";
+      },
+    };
+    const normWithMsg = toDuskError(withMsg);
+    expect(normWithMsg.message).toBe("Keep this message");
+    expect(toStringCalls).toBe(0);
+  });
 });
 
 describe("values & codecs", () => {

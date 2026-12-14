@@ -1,15 +1,16 @@
 import type { ConnectOptions, DuskWalletState } from "../types.js";
 import { createDuskWallet, type DuskWallet, type DuskWalletOptions } from "../wallet.js";
-import { createDuskConnectModal, type DuskConnectModal } from "./modal.js";
+import {
+  createDuskConnectModal,
+  deriveStatus,
+  networkLabel,
+  shortenMiddle,
+  type DuskConnectModal,
+} from "./modal.js";
 import { DCONNECT_UI_BASE_CSS } from "./styles.js";
 
 /** Default custom-element tag registered by {@link defineDuskConnectButton}. */
 export const DUSK_CONNECT_BUTTON_TAG = "dusk-connect-button";
-
-function shortenMiddle(s: string, left = 6, right = 4): string {
-  if (!s || s.length <= left + right + 3) return s;
-  return `${s.slice(0, left)}…${s.slice(-right)}`;
-}
 
 const BUTTON_CSS = `
 ${DCONNECT_UI_BASE_CSS}
@@ -133,7 +134,7 @@ export class DuskConnectButtonElement extends BaseHTMLElement {
 
   private _render(st: DuskWalletState): void {
     if (!this._shadow) return;
-    const status = st.providers.length === 0 ? "missing" : st.session.status;
+    const status = deriveStatus(st);
     let label = this.getAttribute("connect-text") || "Connect wallet";
     if (status === "missing") label = this.getAttribute("install-text") || "Install wallet";
     else if (status === "locked") label = this.getAttribute("locked-text") || "Unlock wallet";
@@ -142,10 +143,7 @@ export class DuskConnectButtonElement extends BaseHTMLElement {
     }
 
     const hideNet = this.hasAttribute("hide-network") && this.getAttribute("hide-network") !== "false";
-    const net =
-      !hideNet && st.session.status !== "disconnected" && st.session.network
-        ? st.session.network.networkName || st.session.network.chainId
-        : "";
+    const net = hideNet ? "" : networkLabel(st);
 
     this._shadow.innerHTML = `<style>${BUTTON_CSS}</style>
       <button type="button" data-status="${status}">

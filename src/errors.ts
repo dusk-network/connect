@@ -89,15 +89,11 @@ const DATA_REASON_MAP: Readonly<Record<string, DuskErrorReason>> = Object.freeze
 });
 
 function inferReason(code: number | undefined, data: unknown, fallback: DuskErrorReason): DuskErrorReason {
-  if (data && typeof data === "object" && !Array.isArray(data)) {
-    const rec = data as Record<string, unknown>;
-    if (rec.sent === "unknown") {
-      return "outcome_unknown";
-    }
-    if (typeof rec.reason === "string") {
-      const mapped = DATA_REASON_MAP[rec.reason];
-      if (mapped) return mapped;
-    }
+  const rec = plainRecord(data);
+  if (rec?.sent === "unknown") return "outcome_unknown";
+  if (typeof rec?.reason === "string" && Object.hasOwn(DATA_REASON_MAP, rec.reason)) {
+    const mapped = DATA_REASON_MAP[rec.reason];
+    if (mapped) return mapped;
   }
   switch (code) {
     case ERROR_CODES.USER_REJECTED:
@@ -133,30 +129,81 @@ function isSafeUncertainMessage(
   return code === undefined && isDirectOutcomeUnknownDuskError;
 }
 
+/** @internal Narrow `value` to a non-array object, or return `null`. */
+export function plainRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function finiteCode(code: unknown): number | undefined {
+  return typeof code === "number" && Number.isFinite(code) ? code : undefined;
+}
+
+/** @internal Build the canonical post-dispatch error: code 4900 and `submission: "unknown"`. */
+export function outcomeUnknownError(
+  message: string,
+  data?: Record<string, unknown> | null,
+  cause?: unknown
+): DuskError {
+  return new DuskError("outcome_unknown", message, {
+    code: ERROR_CODES.DISCONNECTED,
+    submission: "unknown",
+    data: { ...data, reason: "outcome_unknown", sent: "unknown" },
+    cause,
+  });
+}
+
+/** @internal Build an `invalid_params` error (-32602). */
+export function invalidParams(message: string, cause?: unknown): DuskError {
+  return new DuskError("invalid_params", message, { code: ERROR_CODES.INVALID_PARAMS, cause });
+}
+
+/** @internal Build the error for a session or context that moved under a pending operation. */
+export function changedError(
+  reason: "session_changed" | "context_changed",
+  message: string,
+  submission?: DuskSubmissionState
+): DuskError {
+  return new DuskError(reason, message, {
+    code: ERROR_CODES.DISCONNECTED,
+    data: { reason },
+    ...(submission ? { submission } : {}),
+  });
+}
+
+/** @internal Mark a failure from before dispatch as `"not_sent"`, keeping any submission state it already has. */
+export function asNotSent(err: DuskError): DuskError {
+  if (err.submission) return err;
+  return new DuskError(err.reason, err.message, {
+    ...(err.code !== undefined ? { code: err.code } : {}),
+    data: err.data,
+    submission: "not_sent",
+    cause: err,
+  });
+}
+
 /** Construct a {@link DuskError} from an RPC code, message, and optional wire data. */
 export function rpcError(code: number, message: string, data?: unknown): DuskError {
   const reason = inferReason(code, data, "internal");
   if (reason === "outcome_unknown") {
-    const safeMessage = isSafeUncertainMessage(code, message, false)
-      ? message
-      : DEFAULT_OUTCOME_UNKNOWN_MESSAGE;
-    const plainData = asPlainData(data);
-    return new DuskError("outcome_unknown", safeMessage, {
-      code: ERROR_CODES.DISCONNECTED,
-      submission: "unknown",
-      data: { ...(plainData ?? {}), reason: "outcome_unknown", sent: "unknown" },
-    });
+    return outcomeUnknownError(
+      isSafeUncertainMessage(code, message, false) ? message : DEFAULT_OUTCOME_UNKNOWN_MESSAGE,
+      plainRecord(data)
+    );
   }
-  return new DuskError(reason, message, {
-    code,
-    ...(data !== undefined ? { data } : {}),
-  });
+  return new DuskError(reason, message, { code, data });
 }
 
-function asPlainData(data: unknown): Record<string, unknown> | null {
-  return data && typeof data === "object" && !Array.isArray(data)
-    ? (data as Record<string, unknown>)
-    : null;
+/** Yield `err` and up to 4 nested `.cause` objects, stopping at a cycle or a non-object. */
+function* causeChain(err: unknown): Generator<Record<string, unknown>> {
+  const seen = new Set<unknown>();
+  let cur = err;
+  while (cur && typeof cur === "object" && seen.size <= 4 && !seen.has(cur)) {
+    seen.add(cur);
+    yield cur as Record<string, unknown>;
+    cur = (cur as { cause?: unknown }).cause;
+  }
 }
 
 /** @internal Scan up to 4 `.cause` hops for any post-dispatch outcome uncertainty signal. */
@@ -167,79 +214,46 @@ export function inspectOutcomeUncertainty(err: unknown): {
   data?: Record<string, unknown>;
   message?: string;
 } {
-  const seen = new Set<unknown>();
-  let cur: unknown = err;
-  let uncertain = false;
-  let uncertainError: DuskError | undefined;
-  let uncertainHash: string | undefined;
-  let uncertainData: Record<string, unknown> | undefined;
-  let uncertainMessage: string | undefined;
-
-  for (let depth = 0; depth <= 4 && cur != null && !seen.has(cur); depth++) {
-    seen.add(cur);
-    if (cur instanceof DuskError) {
-      const data = asPlainData(cur.data);
-      const hopHash = typeof data?.hash === "string" && data.hash.trim() ? data.hash.trim() : undefined;
-      if (
-        cur.submission === "unknown" ||
-        cur.reason === "outcome_unknown" ||
-        data?.reason === "outcome_unknown" ||
-        data?.sent === "unknown"
-      ) {
-        uncertain = true;
-        if (!uncertainHash && hopHash) uncertainHash = hopHash;
-        const safeMsg = isSafeUncertainMessage(cur.code, cur.message, cur.reason === "outcome_unknown");
-        if (
-          !uncertainError &&
-          cur.reason === "outcome_unknown" &&
-          cur.submission === "unknown" &&
-          safeMsg
-        ) {
-          uncertainError = cur;
-        }
-        if (!uncertainData && data) uncertainData = data;
-        if (!uncertainMessage && safeMsg) {
-          uncertainMessage = cur.message;
-        }
-      }
-      cur = cur.cause;
+  const found: ReturnType<typeof inspectOutcomeUncertainty> = { uncertain: false };
+  for (const hop of causeChain(err)) {
+    const data = plainRecord(hop.data);
+    const unknownReason = hop.reason === "outcome_unknown";
+    if (
+      hop.submission !== "unknown" &&
+      !unknownReason &&
+      data?.reason !== "outcome_unknown" &&
+      data?.sent !== "unknown"
+    ) {
       continue;
     }
-    if (typeof cur === "object") {
-      const rec = cur as Record<string, unknown>;
-      const data = asPlainData(rec.data);
-      const hopHash = typeof data?.hash === "string" && data.hash.trim() ? data.hash.trim() : undefined;
-      const recCode = typeof rec.code === "number" && Number.isFinite(rec.code) ? rec.code : undefined;
-      // Recognize cross-package/structural DuskError uncertainty as well as wire data markers.
-      if (
-        rec.submission === "unknown" ||
-        rec.reason === "outcome_unknown" ||
-        data?.reason === "outcome_unknown" ||
-        data?.sent === "unknown"
-      ) {
-        uncertain = true;
-        if (!uncertainHash && hopHash) uncertainHash = hopHash;
-        if (!uncertainData && data) uncertainData = data;
-        if (
-          !uncertainMessage &&
-          isSafeUncertainMessage(recCode, rec.message, rec.name === "DuskError" && rec.reason === "outcome_unknown")
-        ) {
-          uncertainMessage = rec.message;
-        }
-      }
-      cur = rec.cause;
-    } else {
-      break;
+    // Only uncertain hops contribute details, so an unrelated outer hash is never adopted.
+    // Name and reason are compared structurally to recognize a DuskError from another package copy.
+    found.uncertain = true;
+    const isDuskErr = hop instanceof DuskError;
+    const hash = typeof data?.hash === "string" ? data.hash.trim() : "";
+    if (!found.hash && hash) found.hash = hash;
+    if (!found.data && data) found.data = data;
+    if (
+      isSafeUncertainMessage(
+        finiteCode(hop.code),
+        hop.message,
+        unknownReason && (isDuskErr || hop.name === "DuskError")
+      )
+    ) {
+      found.message ??= hop.message;
+      if (isDuskErr && unknownReason && hop.submission === "unknown") found.error ??= hop;
     }
   }
+  return found;
+}
 
-  return {
-    uncertain,
-    ...(uncertainError ? { error: uncertainError } : {}),
-    ...(uncertainHash ? { hash: uncertainHash } : {}),
-    ...(uncertainData ? { data: uncertainData } : {}),
-    ...(uncertainMessage ? { message: uncertainMessage } : {}),
-  };
+function safeErrorString(err: unknown): string {
+  if (err == null) return "Unknown Dusk wallet error";
+  try {
+    return String(err);
+  } catch {
+    return "Unknown Dusk wallet error";
+  }
 }
 
 /**
@@ -250,73 +264,38 @@ export function inspectOutcomeUncertainty(err: unknown): {
  * anywhere in the bounded cause chain takes precedence over conflicting rejection/unauthorized codes.
  */
 export function toDuskError(err: unknown, fallbackReason: DuskErrorReason = "internal"): DuskError {
-  const uncertainty = inspectOutcomeUncertainty(err);
-  if (uncertainty.uncertain) {
-    if (
-      uncertainty.error &&
-      (!uncertainty.hash || asPlainData(uncertainty.error.data)?.hash === uncertainty.hash)
-    ) {
-      return uncertainty.error;
-    }
-    const mergedData: Record<string, unknown> = {
-      ...(uncertainty.data ?? {}),
-      reason: "outcome_unknown",
-      sent: "unknown",
-      ...(uncertainty.hash ? { hash: uncertainty.hash } : {}),
-    };
-    return new DuskError(
-      "outcome_unknown",
-      uncertainty.message ?? DEFAULT_OUTCOME_UNKNOWN_MESSAGE,
-      {
-        code: ERROR_CODES.DISCONNECTED,
-        data: mergedData,
-        submission: "unknown",
-        cause: err,
-      }
+  const { uncertain, error, hash, data: uncertainData, message: uncertainMessage } =
+    inspectOutcomeUncertainty(err);
+  if (uncertain) {
+    if (error && (!hash || plainRecord(error.data)?.hash === hash)) return error;
+    return outcomeUnknownError(
+      uncertainMessage ?? DEFAULT_OUTCOME_UNKNOWN_MESSAGE,
+      { ...uncertainData, ...(hash ? { hash } : {}) },
+      err
     );
   }
-
   if (err instanceof DuskError) return err;
 
   const record = err && typeof err === "object" ? (err as Record<string, unknown>) : null;
-  const outerCode =
-    typeof record?.code === "number" && Number.isFinite(record.code) ? record.code : undefined;
-  const outerData = record?.data;
-  const outerHasSignal = outerCode !== undefined || outerData !== undefined;
-
-  let code = outerCode;
-  let data = outerData;
-  if (!outerHasSignal) {
-    const seen = new Set<unknown>();
-    let cur: unknown = err;
-    for (let depth = 0; depth <= 4 && cur != null && !seen.has(cur); depth++) {
-      seen.add(cur);
-      if (cur instanceof DuskError) return cur;
-      if (typeof cur === "object") {
-        const rec = cur as Record<string, unknown>;
-        if (code === undefined && typeof rec.code === "number" && Number.isFinite(rec.code)) {
-          code = rec.code;
-        }
-        if (data === undefined && rec.data !== undefined) {
-          data = rec.data;
-        }
-        cur = rec.cause;
-      } else {
-        break;
-      }
+  let code = finiteCode(record?.code);
+  let data = record?.data;
+  if (code === undefined && data === undefined) {
+    for (const hop of causeChain(err)) {
+      if (hop instanceof DuskError) return hop;
+      code ??= finiteCode(hop.code);
+      if (data === undefined) data = hop.data;
     }
   }
 
-  const reason = inferReason(code, data, fallbackReason);
   const message =
     err instanceof Error
       ? err.message
       : typeof record?.message === "string" && record.message.trim()
         ? record.message
-        : String(err ?? "Unknown Dusk wallet error");
-  return new DuskError(reason, message, {
+        : safeErrorString(err);
+  return new DuskError(inferReason(code, data, fallbackReason), message, {
     ...(code !== undefined ? { code } : {}),
-    ...(data !== undefined ? { data } : {}),
+    data,
     cause: err,
   });
 }

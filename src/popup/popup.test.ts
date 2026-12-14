@@ -8,6 +8,8 @@ import {
   isAllowedPopupOrigin,
   parsePopupEnvelope,
   resolveWalletConnectUrl,
+  type PopupEnvelope,
+  type PopupReqMessage,
 } from "./protocol.js";
 import { createWebPopupProvider, isWebPopupProvider } from "./provider.js";
 import { SAMPLE_CONTRACT_ID } from "../test/fixture.js";
@@ -55,6 +57,21 @@ function makeFakeHostWindow(openImpl: () => Window | null) {
   return { host: host as unknown as Window, raw: host, messageListeners, deliver };
 }
 
+const HEADER = { protocol: POPUP_PROTOCOL_ID, v: POPUP_PROTOCOL_VERSION, boot: BOOT } as const;
+const READY = encodePopupEnvelope({ ...HEADER, type: "READY" });
+
+/** The REQ envelope the provider posted as message `index`. */
+function postedReq(popup: ReturnType<typeof makeFakePopupWindow>, index = 0): PopupReqMessage {
+  const parsed = parsePopupEnvelope(popup.posted[index]?.data);
+  if (!parsed.ok || parsed.msg.type !== "REQ") throw new Error("expected REQ");
+  return parsed.msg;
+}
+
+/** Encode a wallet message that echoes the session and request ids of `req`. */
+function replyTo({ sessionId, requestId }: PopupReqMessage, fields: Record<string, unknown>): string {
+  return encodePopupEnvelope({ ...HEADER, sessionId, requestId, ...fields } as PopupEnvelope);
+}
+
 describe("popup protocol security & lifecycle", () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -93,6 +110,42 @@ describe("popup protocol security & lifecycle", () => {
     ).toBe(false);
   });
 
+  it("returns { ok: false } instead of throwing when an envelope field has the wrong JSON type", () => {
+    const base = { protocol: POPUP_PROTOCOL_ID, v: POPUP_PROTOCOL_VERSION, boot: BOOT };
+    const req = { ...base, type: "REQ", sessionId: BOOT, requestId: "req-1", method: "dusk_signAuth" };
+    const res = { ...base, type: "RES", sessionId: BOOT, requestId: "req-1", ok: false };
+    expect(parsePopupEnvelope(JSON.stringify(req)).ok).toBe(true);
+
+    // Objects are rebuilt without a prototype, so String(value) on any of these would throw.
+    for (const bad of [{}, { toString: null }, [{}], null, 7]) {
+      for (const envelope of [
+        { ...base, type: bad },
+        { ...base, type: "READY", boot: bad },
+        { ...req, sessionId: bad },
+        { ...req, requestId: bad },
+        { ...req, method: bad },
+        { ...req, expected: { chainId: bad } },
+        { ...base, type: "PING", sessionId: BOOT, requestId: "req-1", nonce: bad },
+        { ...base, type: "CLOSE", sessionId: BOOT, reason: bad },
+        { ...res, ok: bad },
+        { ...res, error: { code: 4001, message: bad } },
+      ]) {
+        expect(parsePopupEnvelope(JSON.stringify(envelope))).toEqual({
+          ok: false,
+          reason: expect.any(String),
+        });
+      }
+    }
+    expect(parsePopupEnvelope(JSON.stringify({ ...req, method: {} }))).toEqual({
+      ok: false,
+      reason: "Disallowed or unknown REQ.method: object",
+    });
+    expect(parsePopupEnvelope(JSON.stringify({ ...req, method: "eth_sign" }))).toEqual({
+      ok: false,
+      reason: "Disallowed or unknown REQ.method: eth_sign",
+    });
+  });
+
   it("registers ZERO window message listeners at creation (StrictMode safe) and detaches on teardown", async () => {
     const popup = makeFakePopupWindow();
     const { host, messageListeners, deliver } = makeFakeHostWindow(() => popup.win);
@@ -105,42 +158,21 @@ describe("popup protocol security & lifecycle", () => {
     const reqPromise = provider.request({ method: "dusk_requestProfiles" });
     expect(messageListeners.size).toBe(1);
 
-    deliver(
-      WALLET_ORIGIN,
-      popup.win,
-      encodePopupEnvelope({
-        protocol: POPUP_PROTOCOL_ID,
-        v: POPUP_PROTOCOL_VERSION,
-        type: "READY",
-        boot: BOOT,
-      })
-    );
+    deliver(WALLET_ORIGIN, popup.win, READY);
     await Promise.resolve();
-    const reqEnv = parsePopupEnvelope(popup.posted[0]?.data);
-    expect(reqEnv.ok && reqEnv.msg.type === "REQ").toBe(true);
-    if (!reqEnv.ok || reqEnv.msg.type !== "REQ") return;
+    const reqEnv = postedReq(popup);
 
-    deliver(
-      WALLET_ORIGIN,
-      popup.win,
-      encodePopupEnvelope({
-        protocol: POPUP_PROTOCOL_ID,
-        v: POPUP_PROTOCOL_VERSION,
-        type: "RES",
-        boot: BOOT,
-        sessionId: reqEnv.msg.sessionId,
-        requestId: reqEnv.msg.requestId,
-        ok: true,
-        result: [{ profileId: "p0", account: "acct0", name: "InvalidUpper.dusk" }],
-        state: {
-          authorized: true,
-          chainId: "dusk:2",
-          nodeUrl: "https://testnet.nodes.dusk.network",
-          networkName: "Testnet",
-          profiles: [{ profileId: "p0", account: "acct0", name: "InvalidUpper.dusk" }],
-        },
-      })
-    );
+    deliver(WALLET_ORIGIN, popup.win, replyTo(reqEnv, {
+      type: "RES", ok: true,
+      result: [{ profileId: "p0", account: "acct0", name: "InvalidUpper.dusk" }],
+      state: {
+        authorized: true,
+        chainId: "dusk:2",
+        nodeUrl: "https://testnet.nodes.dusk.network",
+        networkName: "Testnet",
+        profiles: [{ profileId: "p0", account: "acct0", name: "InvalidUpper.dusk" }],
+      },
+    }));
 
     await reqPromise;
     // Detached cleanly after terminal/non-keepAlive response!
@@ -176,34 +208,14 @@ describe("popup protocol security & lifecycle", () => {
       const { host: host2, deliver: deliver2 } = makeFakeHostWindow(() => popup2.win);
       const prov2 = createWebPopupProvider({ connectUrl: CONNECT_URL, windowRef: host2 });
       const reqP = prov2.request({ method: "dusk_requestProfiles" });
-      deliver2(
-        WALLET_ORIGIN,
-        popup2.win,
-        encodePopupEnvelope({
-          protocol: POPUP_PROTOCOL_ID,
-          v: POPUP_PROTOCOL_VERSION,
-          type: "READY",
-          boot: BOOT,
-        })
-      );
+      deliver2(WALLET_ORIGIN, popup2.win, READY);
       await Promise.resolve();
-      const env = parsePopupEnvelope(popup2.posted[0]?.data);
-      if (!env.ok || env.msg.type !== "REQ") throw new Error("expected REQ");
-      deliver2(
-        WALLET_ORIGIN,
-        popup2.win,
-        encodePopupEnvelope({
-          protocol: POPUP_PROTOCOL_ID,
-          v: POPUP_PROTOCOL_VERSION,
-          type: "RES",
-          boot: BOOT,
-          sessionId: env.msg.sessionId,
-          requestId: env.msg.requestId,
-          ok: true,
-          result: [{ profileId: "p0", account: "acct0" }],
-          state: scenario.state,
-        })
-      );
+      const env = postedReq(popup2);
+      deliver2(WALLET_ORIGIN, popup2.win, replyTo(env, {
+        type: "RES", ok: true,
+        result: [{ profileId: "p0", account: "acct0" }],
+        state: scenario.state,
+      }));
       await reqP;
       expect(prov2.isAuthorized).toBe(scenario.expectedAuth);
       expect(prov2.profiles).toEqual(scenario.expectedProfiles);
@@ -232,36 +244,13 @@ describe("popup protocol security & lifecycle", () => {
       expected: { chainId: "dusk:2", account: "acct0" },
     });
 
-    deliver(
-      WALLET_ORIGIN,
-      popup.win,
-      encodePopupEnvelope({
-        protocol: POPUP_PROTOCOL_ID,
-        v: POPUP_PROTOCOL_VERSION,
-        type: "READY",
-        boot: BOOT,
-      })
-    );
+    deliver(WALLET_ORIGIN, popup.win, READY);
     await Promise.resolve();
-    const reqEnv = parsePopupEnvelope(popup.posted[0]?.data);
-    expect(reqEnv.ok && reqEnv.msg.type === "REQ").toBe(true);
-    if (!reqEnv.ok || reqEnv.msg.type !== "REQ") return;
-    expect(reqEnv.msg.expected).toEqual({ chainId: "dusk:2", account: "acct0" });
+    const reqEnv = postedReq(popup);
+    expect(reqEnv.expected).toEqual({ chainId: "dusk:2", account: "acct0" });
 
     // Wallet sends PING right before signing -> provider replies PONG and marks signingStarted = true
-    deliver(
-      WALLET_ORIGIN,
-      popup.win,
-      encodePopupEnvelope({
-        protocol: POPUP_PROTOCOL_ID,
-        v: POPUP_PROTOCOL_VERSION,
-        type: "PING",
-        boot: BOOT,
-        sessionId: reqEnv.msg.sessionId,
-        requestId: reqEnv.msg.requestId,
-        nonce: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      })
-    );
+    deliver(WALLET_ORIGIN, popup.win, replyTo(reqEnv, { type: "PING", nonce: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }));
     expect(popup.posted).toHaveLength(2);
 
     // Popup closes unexpectedly AFTER signing started -> must reject with outcome_unknown!
@@ -274,6 +263,50 @@ describe("popup protocol security & lifecycle", () => {
     const err = await settled;
     expect(isDuskError(err, "outcome_unknown")).toBe(true);
     provider.destroy();
+  });
+
+  it("reports how far a send got for every way of losing the popup", async () => {
+    vi.useFakeTimers();
+    const coop = { reason: "disconnected", code: 4900, data: { reason: "coop_or_popup_closed", sent: false } };
+    const reloaded = { reason: "disconnected", code: 4900, data: { reason: "popup_reloaded", sent: false } };
+    const rejected = (reason: string) => ({ reason: "user_rejected", code: 4001, data: { reason, sent: false } });
+    const unknown = { reason: "outcome_unknown", code: 4900, submission: "unknown", data: { sent: "unknown" } };
+    for (const [loss, stage, expected] of [
+      ["popup_closed", "opened", coop],
+      ["popup_closed", "dispatched", rejected("popup_closed")],
+      ["popup_closed", "signing", unknown],
+      ["wallet_closed", "dispatched", rejected("wallet_closed")],
+      ["wallet_closed", "signing", unknown],
+      ["popup_reloaded", "dispatched", reloaded],
+      ["popup_reloaded", "signing", unknown],
+    ] as const) {
+      const popup = makeFakePopupWindow();
+      const { host, deliver } = makeFakeHostWindow(() => popup.win);
+      const provider = createWebPopupProvider({ connectUrl: CONNECT_URL, windowRef: host });
+      const settled = provider
+        .request({
+          method: "dusk_sendTransaction",
+          params: { kind: "transfer", privacy: "public", to: "dest", amount: "1" },
+        })
+        .catch((err: unknown) => err);
+
+      if (stage !== "opened") {
+        deliver(WALLET_ORIGIN, popup.win, READY);
+        await vi.advanceTimersByTimeAsync(0);
+        const req = postedReq(popup);
+        if (stage === "signing") deliver(WALLET_ORIGIN, popup.win, replyTo(req, { type: "PING", nonce: BOOT }));
+        if (loss === "wallet_closed") {
+          const close = { ...HEADER, type: "CLOSE", sessionId: req.sessionId } as const;
+          deliver(WALLET_ORIGIN, popup.win, encodePopupEnvelope(close));
+        } else if (loss === "popup_reloaded") {
+          const rebooted = { ...HEADER, type: "READY", boot: "f".repeat(32) } as const;
+          deliver(WALLET_ORIGIN, popup.win, encodePopupEnvelope(rebooted));
+        }
+      }
+      if (loss === "popup_closed") popup.raw.closed = true;
+      await vi.advanceTimersByTimeAsync(300);
+      expect(await settled, `${loss} while ${stage}`).toMatchObject(expected);
+    }
   });
 
   it("handles onPopupBlocked recovery and leaves popup open on wallet-reported outcome_unknown", async () => {
@@ -301,34 +334,14 @@ describe("popup protocol security & lifecycle", () => {
     await new Promise((r) => setTimeout(r, 0));
     expect(aborted).toBe(true);
 
-    deliver(
-      WALLET_ORIGIN,
-      popup.win,
-      encodePopupEnvelope({
-        protocol: POPUP_PROTOCOL_ID,
-        v: POPUP_PROTOCOL_VERSION,
-        type: "READY",
-        boot: BOOT,
-      })
-    );
+    deliver(WALLET_ORIGIN, popup.win, READY);
     await new Promise((r) => setTimeout(r, 0));
-    const reqEnv = parsePopupEnvelope(popup.posted[0]?.data);
-    if (!reqEnv.ok || reqEnv.msg.type !== "REQ") throw new Error("expected REQ");
+    const reqEnv = postedReq(popup);
 
-    deliver(
-      WALLET_ORIGIN,
-      popup.win,
-      encodePopupEnvelope({
-        protocol: POPUP_PROTOCOL_ID,
-        v: POPUP_PROTOCOL_VERSION,
-        type: "RES",
-        boot: BOOT,
-        sessionId: reqEnv.msg.sessionId,
-        requestId: reqEnv.msg.requestId,
-        ok: false,
-        error: { code: 4900, message: "Check Activity", data: { reason: "outcome_unknown" } },
-      })
-    );
+    deliver(WALLET_ORIGIN, popup.win, replyTo(reqEnv, {
+      type: "RES", ok: false,
+      error: { code: 4900, message: "Check Activity", data: { reason: "outcome_unknown" } },
+    }));
 
     await expect(reqPromise).rejects.toSatisfy((e: unknown) => isDuskError(e, "outcome_unknown"));
     // Popup stays open so wallet's own guidance screen remains visible!
@@ -352,31 +365,16 @@ describe("popup protocol security & lifecycle", () => {
     // keepOpenForFlow keeps popup + message listener alive across non-terminal connect -> terminal send
     expect(provider.prepareFromGesture({ keepOpenForFlow: true })).toBe(true);
     expect(messageListeners.size).toBe(1);
-    deliver(
-      WALLET_ORIGIN,
-      popup.win,
-      encodePopupEnvelope({ protocol: POPUP_PROTOCOL_ID, v: POPUP_PROTOCOL_VERSION, type: "READY", boot: BOOT })
-    );
+    deliver(WALLET_ORIGIN, popup.win, READY);
 
     const connectP = provider.request({ method: "dusk_requestProfiles" });
     await new Promise((r) => setTimeout(r, 0));
-    const req1 = parsePopupEnvelope(popup.posted[0]?.data);
-    if (!req1.ok || req1.msg.type !== "REQ") throw new Error("expected REQ 1");
-    deliver(
-      WALLET_ORIGIN,
-      popup.win,
-      encodePopupEnvelope({
-        protocol: POPUP_PROTOCOL_ID,
-        v: POPUP_PROTOCOL_VERSION,
-        type: "RES",
-        boot: BOOT,
-        sessionId: req1.msg.sessionId,
-        requestId: req1.msg.requestId,
-        ok: true,
-        result: [{ profileId: "p0", account: "acct0" }],
-        state: { authorized: true, chainId: "dusk:2", profiles: [{ profileId: "p0", account: "acct0" }] },
-      })
-    );
+    const req1 = postedReq(popup);
+    deliver(WALLET_ORIGIN, popup.win, replyTo(req1, {
+      type: "RES", ok: true,
+      result: [{ profileId: "p0", account: "acct0" }],
+      state: { authorized: true, chainId: "dusk:2", profiles: [{ profileId: "p0", account: "acct0" }] },
+    }));
     await connectP;
     expect(popup.raw.close).not.toHaveBeenCalled();
     expect(messageListeners.size).toBe(1);
@@ -388,23 +386,10 @@ describe("popup protocol security & lifecycle", () => {
     });
     await new Promise((r) => setTimeout(r, 0));
     expect(host.open).toHaveBeenCalledTimes(1);
-    const req2 = parsePopupEnvelope(popup.posted[1]?.data);
-    if (!req2.ok || req2.msg.type !== "REQ") throw new Error("expected REQ 2");
+    const req2 = postedReq(popup, 1);
 
     // PING starts signing -> destroy() must reject with outcome_unknown and detach message listener!
-    deliver(
-      WALLET_ORIGIN,
-      popup.win,
-      encodePopupEnvelope({
-        protocol: POPUP_PROTOCOL_ID,
-        v: POPUP_PROTOCOL_VERSION,
-        type: "PING",
-        boot: BOOT,
-        sessionId: req2.msg.sessionId,
-        requestId: req2.msg.requestId,
-        nonce: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      })
-    );
+    deliver(WALLET_ORIGIN, popup.win, replyTo(req2, { type: "PING", nonce: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }));
     const settled = sendP.then(() => null, (e) => e);
     provider.destroy();
     expect(isDuskError(await settled, "outcome_unknown")).toBe(true);
@@ -452,33 +437,18 @@ describe("popup protocol security & lifecycle", () => {
 
     // Next request opens fresh popup and does NOT inherit stale keepOpenForFlow=true
     const reqP = p2.request({ method: "dusk_requestProfiles" });
-    deliver(
-      WALLET_ORIGIN,
-      popups[1]!.win,
-      encodePopupEnvelope({ protocol: POPUP_PROTOCOL_ID, v: POPUP_PROTOCOL_VERSION, type: "READY", boot: BOOT })
-    );
+    deliver(WALLET_ORIGIN, popups[1]!.win, READY);
     await new Promise((r) => setTimeout(r, 0));
     // closePreparedPopup while request is active must be a no-op!
     p2.closePreparedPopup();
     expect(popups[1]!.raw.close).not.toHaveBeenCalled();
 
-    const env = parsePopupEnvelope(popups[1]!.posted[0]?.data);
-    if (!env.ok || env.msg.type !== "REQ") throw new Error("expected REQ");
-    deliver(
-      WALLET_ORIGIN,
-      popups[1]!.win,
-      encodePopupEnvelope({
-        protocol: POPUP_PROTOCOL_ID,
-        v: POPUP_PROTOCOL_VERSION,
-        type: "RES",
-        boot: BOOT,
-        sessionId: env.msg.sessionId,
-        requestId: env.msg.requestId,
-        ok: true,
-        result: [{ profileId: "p0", account: "acct0" }],
-        state: { authorized: true, chainId: "dusk:2", profiles: [{ profileId: "p0", account: "acct0" }] },
-      })
-    );
+    const env = postedReq(popups[1]!);
+    deliver(WALLET_ORIGIN, popups[1]!.win, replyTo(env, {
+      type: "RES", ok: true,
+      result: [{ profileId: "p0", account: "acct0" }],
+      state: { authorized: true, chainId: "dusk:2", profiles: [{ profileId: "p0", account: "acct0" }] },
+    }));
     await reqP;
     // Closed automatically because keepOpenForFlow was cleared!
     expect(popups[1]!.raw.close).toHaveBeenCalledTimes(1);
@@ -496,40 +466,21 @@ describe("popup protocol security & lifecycle", () => {
     await new Promise((r) => setTimeout(r, 0));
 
     // Spoofed origin with real popup source must be ignored (no REQ sent yet)
-    deliver(
-      "https://evil.example",
-      popup.win,
-      encodePopupEnvelope({ protocol: POPUP_PROTOCOL_ID, v: POPUP_PROTOCOL_VERSION, type: "READY", boot: BOOT })
-    );
+    deliver("https://evil.example", popup.win, READY);
     // Real origin with foreign popup source must also be ignored
-    deliver(
-      WALLET_ORIGIN,
-      foreignPopup.win,
-      encodePopupEnvelope({ protocol: POPUP_PROTOCOL_ID, v: POPUP_PROTOCOL_VERSION, type: "READY", boot: BOOT })
-    );
+    deliver(WALLET_ORIGIN, foreignPopup.win, READY);
     await new Promise((r) => setTimeout(r, 0));
     expect(popup.posted).toHaveLength(0);
 
     // Genuine origin + genuine popup source completes READY -> REQ
-    deliver(
-      WALLET_ORIGIN,
-      popup.win,
-      encodePopupEnvelope({ protocol: POPUP_PROTOCOL_ID, v: POPUP_PROTOCOL_VERSION, type: "READY", boot: BOOT })
-    );
+    deliver(WALLET_ORIGIN, popup.win, READY);
     await new Promise((r) => setTimeout(r, 0));
     expect(popup.posted).toHaveLength(1);
-    const req = parsePopupEnvelope(popup.posted[0]?.data);
-    if (!req.ok || req.msg.type !== "REQ") throw new Error("expected REQ");
+    const req = postedReq(popup);
 
     // Spoofed RES from wrong origin or wrong source must NOT settle the pending request
-    const spoofedRes = encodePopupEnvelope({
-      protocol: POPUP_PROTOCOL_ID,
-      v: POPUP_PROTOCOL_VERSION,
-      type: "RES",
-      boot: BOOT,
-      sessionId: req.msg.sessionId,
-      requestId: req.msg.requestId,
-      ok: true,
+    const spoofedRes = replyTo(req, {
+      type: "RES", ok: true,
       result: [{ profileId: "p-evil", account: "evil" }],
       state: { authorized: true, chainId: "dusk:2", profiles: [{ profileId: "p-evil", account: "evil" }] },
     });
@@ -539,21 +490,11 @@ describe("popup protocol security & lifecycle", () => {
     expect(provider.isAuthorized).toBe(false);
 
     // Genuine RES resolves cleanly
-    deliver(
-      WALLET_ORIGIN,
-      popup.win,
-      encodePopupEnvelope({
-        protocol: POPUP_PROTOCOL_ID,
-        v: POPUP_PROTOCOL_VERSION,
-        type: "RES",
-        boot: BOOT,
-        sessionId: req.msg.sessionId,
-        requestId: req.msg.requestId,
-        ok: true,
-        result: [{ profileId: "p0", account: "acct0" }],
-        state: { authorized: true, chainId: "dusk:2", profiles: [{ profileId: "p0", account: "acct0" }] },
-      })
-    );
+    deliver(WALLET_ORIGIN, popup.win, replyTo(req, {
+      type: "RES", ok: true,
+      result: [{ profileId: "p0", account: "acct0" }],
+      state: { authorized: true, chainId: "dusk:2", profiles: [{ profileId: "p0", account: "acct0" }] },
+    }));
     await expect(reqPromise).resolves.toEqual([{ profileId: "p0", account: "acct0" }]);
     provider.destroy();
   });
@@ -612,11 +553,7 @@ describe("popup protocol security & lifecycle", () => {
       const { host, deliver } = makeFakeHostWindow(() => popup.win);
       const pEncode = createWebPopupProvider({ connectUrl: CONNECT_URL, windowRef: host });
       const reqP = pEncode.request({ method: "dusk_sendTransaction", params: badParams });
-      deliver(
-        WALLET_ORIGIN,
-        popup.win,
-        encodePopupEnvelope({ protocol: POPUP_PROTOCOL_ID, v: POPUP_PROTOCOL_VERSION, type: "READY", boot: BOOT })
-      );
+      deliver(WALLET_ORIGIN, popup.win, READY);
       await expect(reqP).rejects.toSatisfy(
         (e: unknown) =>
           isDuskError(e) &&
@@ -681,11 +618,7 @@ describe("popup protocol security & lifecycle", () => {
 
       const activePopup = mode === "close_mid_flight" ? popups[0]! : popups[1]!;
       const reqP = pFlow.request({ method: "dusk_requestProfiles" });
-      deliver(
-        WALLET_ORIGIN,
-        activePopup.win,
-        encodePopupEnvelope({ protocol: POPUP_PROTOCOL_ID, v: POPUP_PROTOCOL_VERSION, type: "READY", boot: BOOT })
-      );
+      deliver(WALLET_ORIGIN, activePopup.win, READY);
       await new Promise((r) => setTimeout(r, 0));
       if (mode === "close_mid_flight") {
         // Calling closePreparedPopup while in-flight keeps the active popup alive until RES,
@@ -693,23 +626,12 @@ describe("popup protocol security & lifecycle", () => {
         pFlow.closePreparedPopup();
         expect(activePopup.raw.close).not.toHaveBeenCalled();
       }
-      const req = parsePopupEnvelope(activePopup.posted[0]?.data);
-      if (!req.ok || req.msg.type !== "REQ") throw new Error("expected REQ");
-      deliver(
-        WALLET_ORIGIN,
-        activePopup.win,
-        encodePopupEnvelope({
-          protocol: POPUP_PROTOCOL_ID,
-          v: POPUP_PROTOCOL_VERSION,
-          type: "RES",
-          boot: BOOT,
-          sessionId: req.msg.sessionId,
-          requestId: req.msg.requestId,
-          ok: true,
-          result: [{ profileId: "p0", account: "acct0" }],
-          state: { authorized: true, chainId: "dusk:2", profiles: [{ profileId: "p0", account: "acct0" }] },
-        })
-      );
+      const req = postedReq(activePopup);
+      deliver(WALLET_ORIGIN, activePopup.win, replyTo(req, {
+        type: "RES", ok: true,
+        result: [{ profileId: "p0", account: "acct0" }],
+        state: { authorized: true, chainId: "dusk:2", profiles: [{ profileId: "p0", account: "acct0" }] },
+      }));
       await reqP;
       expect(activePopup.raw.close).toHaveBeenCalledTimes(1);
       pFlow.destroy();
@@ -725,28 +647,13 @@ describe("popup protocol security & lifecycle", () => {
       const { host, deliver } = makeFakeHostWindow(() => popup.win);
       const prov = createWebPopupProvider({ connectUrl: CONNECT_URL, windowRef: host });
       const reqP = prov.request({ method: "dusk_sendTransaction", params: validTransfer });
-      deliver(
-        WALLET_ORIGIN,
-        popup.win,
-        encodePopupEnvelope({ protocol: POPUP_PROTOCOL_ID, v: POPUP_PROTOCOL_VERSION, type: "READY", boot: BOOT })
-      );
+      deliver(WALLET_ORIGIN, popup.win, READY);
       await new Promise((r) => setTimeout(r, 0));
-      const req = parsePopupEnvelope(popup.posted[0]?.data);
-      if (!req.ok || req.msg.type !== "REQ") throw new Error("expected REQ");
-      deliver(
-        WALLET_ORIGIN,
-        popup.win,
-        encodePopupEnvelope({
-          protocol: POPUP_PROTOCOL_ID,
-          v: POPUP_PROTOCOL_VERSION,
-          type: "RES",
-          boot: BOOT,
-          sessionId: req.msg.sessionId,
-          requestId: req.msg.requestId,
-          ok: false,
-          error: { code, message, data: { sent: "unknown", hash: TX_HASH } },
-        })
-      );
+      const req = postedReq(popup);
+      deliver(WALLET_ORIGIN, popup.win, replyTo(req, {
+        type: "RES", ok: false,
+        error: { code, message, data: { sent: "unknown", hash: TX_HASH } },
+      }));
       await expect(reqP).rejects.toSatisfy(
         (e: unknown) =>
           isDuskError(e, "outcome_unknown") &&
@@ -778,6 +685,39 @@ describe("popup protocol security & lifecycle", () => {
       });
       await expect(prov.request({ method: "dusk_requestProfiles" })).rejects.toThrow();
       expect(retryPopup.raw.close).toHaveBeenCalled();
+    }
+
+    // 6. onPopupBlocked throwing null-prototype or hostile-getter objects normalizes cleanly and does not wedge inFlight
+    for (const hostile of [
+      Object.create(null),
+      {
+        get data() {
+          throw new TypeError("data unavailable");
+        },
+      },
+    ]) {
+      const popup = makeFakePopupWindow();
+      let blockedOnce = true;
+      const { host, deliver } = makeFakeHostWindow(() => (blockedOnce ? ((blockedOnce = false), null) : popup.win));
+      const prov = createWebPopupProvider({
+        connectUrl: CONNECT_URL,
+        windowRef: host,
+        onPopupBlocked: () => {
+          throw hostile;
+        },
+      });
+      await expect(prov.request({ method: "dusk_sendTransaction", params: validTransfer })).rejects.toSatisfy(
+        (e: unknown) => isDuskError(e, "internal") && e.submission === "not_sent"
+      );
+      expect(prov.isBusy).toBe(false);
+      // Provider is not stuck busy: a subsequent request opens and succeeds normally.
+      const nextP = prov.request({ method: "dusk_requestProfiles" });
+      deliver(WALLET_ORIGIN, popup.win, READY);
+      await new Promise((r) => setTimeout(r, 0));
+      const req = postedReq(popup);
+      deliver(WALLET_ORIGIN, popup.win, replyTo(req, { type: "RES", ok: true, result: [{ account: "acct-1" }] }));
+      await expect(nextP).resolves.toEqual([{ account: "acct-1" }]);
+      prov.destroy();
     }
   });
 });
