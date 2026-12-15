@@ -1,5 +1,8 @@
 # Dusk Connect (`@dusk/connect`)
 
+> [!IMPORTANT]
+> **Moved & Archived:** As of `0.7.0`, `@dusk-network/connect` (npm) and `@dusk/connect` (JSR) are developed and published from [`dusk-network/app-core`](https://github.com/dusk-network/app-core/tree/main/packages/connect). This standalone repository is archived for historical reference (through `0.6.0`).
+
 ![Dusk Connect design](./dusk-connect.png)
 
 A lean, zero-dependency, framework-agnostic SDK for **multi-transport Dusk Wallet integration** (browser extensions, standalone Dusk Web Wallet popup, and future mobile/relay transports), Rusk HTTP/RUES node access, Rust WASM data-driver contract calls, and optional Connect UI.
